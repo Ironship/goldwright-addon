@@ -271,6 +271,11 @@ local function build()
     "ttSales",
     L["What you sold of the item, your last price and how much of yours sold, from your auction mail."]
   )
+  check(
+    L["Your purchases (expanded view)"],
+    "ttBought",
+    L["What you bought of the item, your last price for one and at which auction house, from your auction mail."]
+  )
   check(string.format(L['"%s" for unknown items'], L["No auction data yet"]), "ttNoData")
   choice(
     L["Expanded view key"],
@@ -341,6 +346,21 @@ local function build()
     L["Key bindings for Post, Cancel next undercut and opening Goldwright: Options › Keybindings › AddOns › Goldwright."],
     20
   )
+
+  -- The Level up planner (LevelPlan.lua, #66, #67): set once, used the next time you plan, so a
+  -- plan you have never changes by itself.
+  heading(L["Level up"])
+  choice(
+    L["Route"],
+    "levelRoute",
+    { { "cheapest", L["Cheapest"] }, { "balanced", L["Balanced"] }, { "fastest", L["Fastest"] } }
+  )
+  note(L["Cheapest: the least gold. Balanced: a little more gold to save many crafts. Fastest: the fewest crafts."], 20)
+  check(L["Count what vendors pay for what you make"], "levelVendor")
+  note(L["Takes the vendor price of what you craft off the cost. Auction house resale is never counted."])
+  check(L["Be ready for bad luck"], "levelBadLuck")
+  note(L["Counts are enough 49 times in 50. Off: the average, so you may run short about half the time."])
+  note(L["Used the next time you click Re-plan or pick a target."], 20)
 
   heading(L["Bait detection"])
   check(

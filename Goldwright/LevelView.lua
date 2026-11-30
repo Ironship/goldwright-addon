@@ -1,12 +1,14 @@
---- The Level up tab of the Crafting window (docs/product/level-up-planner.md §1): the cheapest route
---- from the open profession's skill to 300 (LevelPlan.lua), as steps on the left and everything
---- still to buy on the right, with a gold total and a button that turns it into a shopping list.
+--- The Level up tab of the Crafting window (docs/product/level-up-planner.md §1, #69): the route from
+--- the open profession's skill to the target (LevelPlan.lua) in the card style of the Sell and Buy
+--- tabs. A summary card on top (how far, how much, how many crafts, what to learn, Re-plan), the
+--- route on the left (one row per step, the count in its own column; a click opens a step's details
+--- in place) and the shopping list with a receipt that adds up on the right. The route style, vendor
+--- value and bad-luck counts are set once in Settings › Level up; the status line names the route.
 ---
---- The plan is worked out when the tab first opens for a profession (or on "Re-plan with today's
---- prices") and kept in GoldwrightDB.levelPlans per character and profession, so it doesn't change
---- under the player after they've bought materials. Steps already done are dimmed, the current one
---- is marked, and the have / buy column follows the bags (and bank, as far as the client knows it).
---- Recipes still to learn are greyed with where to learn them.
+--- The plan is worked out when the tab first opens for a profession (or on Re-plan) and kept in
+--- GoldwrightDB.levelPlans per character and profession, so it doesn't change under the player after
+--- they've bought materials. Steps already done are dimmed, the current one is marked, and the have /
+--- need column follows the bags (and bank, as far as the client knows it).
 ---
 --- Read-only: only our own frames; client getters only (C_TradeSkillUI.GetRecipeInfo, GetItemCount,
 --- item info, C_Map.GetAreaInfo, UnitName).
@@ -15,24 +17,48 @@ local L = GW.L
 
 local UI = GW.UI
 local fs, setColor = UI.FontString, UI.SetColor
-local GREY, WHITE = UI.GREY, UI.WHITE
-local GOLD = { 1, 0.82, 0 }
-local ORANGE = { 1, 0.5, 0.25 }
-local GREEN = { 0.45, 0.85, 0.45 }
+local T -- the look's colours (UI.Tokens), set when the tab is built
 
-local STEP_ROWS, STEP_H, STEP_W = 12, 30, 420
+-- The profession window's own recipe colours.
+local COLOURS = {
+  orange = { 1, 0.5, 0.25 },
+  yellow = { 1, 1, 0 },
+  green = { 0.25, 0.75, 0.25 },
+  grey = { 0.5, 0.5, 0.5 },
+}
 local TICK = "|TInterface\\RaidFrame\\ReadyCheck-Ready:14:14|t" -- the game's ready-check tick (fonts may lack a tick)
+local ARROW = "|TInterface\\ChatFrame\\ChatFrameExpandArrow:14:14|t" -- fonts may lack an arrow
 --- Rank names, translated (the plan keeps the English name).
 local RANK_NAMES = { Journeyman = L["Journeyman"], Expert = L["Expert"], Artisan = L["Artisan"] }
-local MAT_ROWS, MAT_H = 13, 18
+--- The status line's words for the route a plan uses (#66).
+local ROUTE_NOTES = {
+  cheapest = L["Cheapest route · change in Settings"],
+  balanced = L["Balanced route · change in Settings"],
+  fastest = L["Fastest route · change in Settings"],
+}
+
+-- Layout in the Crafting window's inset (764 x 452).
+local INNER_W = GW.CRAFT_INNER_W or 764
+local SUMMARY_H = 66
+local CARDS_TOP = -(6 + SUMMARY_H + 6)
+local STEP_W = 422 -- the route card
+local LIST_TOP = 30 -- rows start under the card's caption
+local STEP_AREA = 312 -- height the route rows can use
+local CRAFT_H, LINE_H, DETAIL_H = 36, 24, 76
+local STEP_ROWS = math.floor(STEP_AREA / LINE_H) + 1 -- row frames: enough for a page of short rows
+local SHOP_X = 6 + STEP_W + 6
+local SHOP_W = INNER_W - SHOP_X - 6
+local MAT_ROWS, MAT_H = 6, 26
+local COST_W, COUNT_W = 96, 58 -- money with coin icons needs ~96 px ("36g 44s 57c")
 
 ---@class LevelViewState
 ---@field plan GoldwrightLevelPlan|nil the plan shown
 ---@field at number|nil when it was worked out (server time)
 ---@field why string|nil why there is no plan
 ---@field line number|nil skill line shown
----@field stepOffset number scroll offset into the steps
+---@field stepOffset number scroll offset into the route (rows: steps, then the gap note)
 ---@field matOffset number scroll offset into the materials
+---@field open table|nil the step whose details are open
 ---@field shopping table|nil GW.LevelPlanShopping rows
 local state = { stepOffset = 0, matOffset = 0 }
 local view -- the frame, built on first Show
@@ -61,6 +87,28 @@ local function recipeInfo(spell)
   if ok and type(info) == "table" and info.name then return info.name, info.icon end
   return string.format(L["Recipe %s"], spell), nil
 end
+
+--- Whether the character knows a recipe now (the plan says what had to be learned when it was made).
+---@param spell number
+---@return boolean
+local function knowsNow(spell)
+  local api = C_TradeSkillUI
+  local ok, info = pcall(api and api.GetRecipeInfo, spell)
+  return ok and type(info) == "table" and info.learned == true
+end
+
+--- Bags and bank (as far as the client knows the bank), like the Sell tab reads its counts.
+---@param item number
+---@return number
+local function have(item)
+  if C_Item and C_Item.GetItemCount then return C_Item.GetItemCount(item, true) or 0 end
+  return GetItemCount and GetItemCount(item, true) or 0
+end
+
+--- Money, rounded to the copper.
+---@param c number
+---@return string
+local function money(c) return GW.Money(math.floor(c + 0.5)) end
 
 --- Where a profession's plan and target are kept for this character:
 --- GoldwrightDB.levelPlans / levelTargets["Name~Surname~Region:line"] (GW.CharacterKey, #47).
@@ -113,7 +161,7 @@ end
 --- Works the plan out again from today's prices and keeps it.
 local function replan()
   local plan, why = GW.LevelPlanNow(state.line and targetOf(state.line) or nil)
-  state.plan, state.why, state.stepOffset, state.matOffset = plan, why, 0, 0
+  state.plan, state.why, state.stepOffset, state.matOffset, state.open = plan, why, 0, 0, nil
   state.at = GetServerTime and GetServerTime() or nil
   if plan then
     GoldwrightDB.levelPlans = GoldwrightDB.levelPlans or {}
@@ -134,33 +182,49 @@ local function loadPlan()
   local skill = GW.ProfessionSkill(line)
   local sameTarget = kept and (kept.target or 300) == targetOf(line)
   if sameTarget and kept.plan and skill and skill >= kept.plan.from and skill < kept.plan.to then
+    if state.plan ~= kept.plan then state.open = nil end
     state.plan, state.at, state.why = kept.plan, kept.at, nil
     return
   end
   replan()
 end
 
---- The second line of a step: what to learn first, and anything to craft first.
+--- The colour a recipe has at a skill in the profession window.
+---@param r table|nil GW.RecipeInfo
+---@param skill number
+---@return number[]
+local function colourAt(r, skill)
+  if not r then return T.text end
+  if skill >= r.grey then return COLOURS.grey end
+  if r.green and skill >= r.green then return COLOURS.green end
+  if skill >= r.yellow then return COLOURS.yellow end
+  return COLOURS.orange
+end
+
+--- What a rank step says: where to train, and the character level when it's short.
 ---@param s GoldwrightLevelStep
----@return string text
----@return number[] color
-local function stepSub(s)
-  if s.kind == "rank" then
-    local r = s.rank
-    local text
-    if r.how == "book" then
-      text =
-        string.format(L["Read the book %s · %s"], itemName(r.item), GW.Money(math.floor((s.cost or r.cost) + 0.5)))
-    elseif r.how == "quest" then
-      text = string.format(L["Quest: %s · level %d"], r.quest or "?", r.level)
-    else
-      text = string.format(L["At the trainer · %s"], GW.Money(s.cost or r.cost))
-    end
-    if s.levelShort then return text .. " · " .. string.format(L["needs level %d"], r.level), ORANGE end
-    return text, GREY
+---@return string
+local function rankText(s)
+  local r = s.rank
+  local how
+  if r.how == "book" then
+    how = string.format(L["Read the book %s · %s"], itemName(r.item), money(s.cost or r.cost))
+  elseif r.how == "quest" then
+    how = string.format(L["Quest: %s · level %d"], r.quest or "?", r.level)
+  else
+    how = string.format(L["At the trainer · %s"], GW.Money(s.cost or r.cost))
   end
+  local text = string.format(L["Skill cap %d: %s rank"], s.from, (RANK_NAMES[r.name] or r.name)) .. " · " .. how
+  if s.levelShort then text = text .. " · " .. string.format(L["needs level %d"], r.level) end
+  return text
+end
+
+--- The second line of a craft step: how to learn it, and anything to craft first.
+---@param s GoldwrightLevelStep
+---@return string
+local function stepSub(s)
   local parts = {}
-  if s.learn then
+  if s.learn and not knowsNow(s.spell) then
     if s.learn.pattern then
       local p = GW.RecipePattern and GW.RecipePattern(state.plan.skillLine, s.spell)
       local horde = UnitFactionGroup and UnitFactionGroup("player") == "Horde"
@@ -172,75 +236,217 @@ local function stepSub(s)
           break
         end
       end
-      local price = s.learn.cost and GW.Money(math.floor(s.learn.cost + 0.5)) or L["price unknown"]
+      local price = s.learn.cost and money(s.learn.cost) or L["price unknown"]
       parts[#parts + 1] = string.format(L["Pattern · %s"], price) .. (where and (" · " .. where) or "")
     else
       parts[#parts + 1] = s.learn.cost and string.format(L["Learn at a trainer · %s"], GW.Money(s.learn.cost))
         or L["Learn at a trainer"]
     end
+  else
+    parts[#parts + 1] = L["Known"]
   end
   for _, i in ipairs(s.intermediates or {}) do
     parts[#parts + 1] = string.format(L["first craft %d× %s"], i.crafts, (recipeInfo(i.spell)))
   end
-  return table.concat(parts, " · "), GREY
+  return table.concat(parts, " · ")
 end
 
---- Draws the steps: done dimmed with a tick, the current one marked, unlearned greyed.
+--- The route's rows: the steps, then a note where no recipe gives points any more.
+---@return table[]
+local function routeRows()
+  local t = {}
+  for _, s in ipairs(state.plan and state.plan.steps or {}) do
+    t[#t + 1] = s
+  end
+  if state.plan and state.plan.gap then t[#t + 1] = { kind = "gap", from = state.plan.gap } end
+  return t
+end
+
+--- Height a route row takes, with its details when open.
+---@param s table
+---@return number
+local function rowHeight(s) return (s.kind == "craft" and CRAFT_H or LINE_H) + (state.open == s and DETAIL_H or 0) end
+
+--- The furthest the route scrolls: the last rows fill the card.
+---@param rows table[]
+---@return number
+local function maxOffset(rows)
+  local h, i = 0, #rows
+  while i >= 1 do
+    h = h + rowHeight(rows[i])
+    if h > STEP_AREA then return i end
+    i = i - 1
+  end
+  return 0
+end
+
+--- Fills the open step's details: where it sits in the recipe's colours, the counts, one craft's
+--- materials and cost, and this step's have / need.
+---@param d table view.detail
+---@param s GoldwrightLevelStep
+local function fillDetail(d, s)
+  local r = GW.RecipeInfo(state.plan.skillLine, s.spell)
+  if not r then return end
+  -- The recipe's colours from where it can be learned to a little past grey, and the step on them.
+  local lo = math.min(r.learn or r.yellow, s.from)
+  local hi = math.max(r.grey + 10, s.to)
+  local span = math.max(1, hi - lo)
+  local x = 0
+  for i, zone in ipairs({
+    { lo, r.yellow },
+    { r.yellow, r.green or r.grey },
+    { r.green or r.grey, r.grey },
+    { r.grey, hi },
+  }) do
+    local w = math.max(0, math.min(zone[2], hi) - math.max(zone[1], lo)) / span * d.barW
+    local z = d.zones[i]
+    z:ClearAllPoints()
+    z:SetPoint("TOPLEFT", d, "TOPLEFT", 12 + x, -6)
+    z:SetWidth(math.max(0.01, w))
+    z:SetShown(w > 0)
+    x = x + w
+  end
+  d.mark:ClearAllPoints()
+  d.mark:SetPoint("TOPLEFT", d, "TOPLEFT", 12 + (s.from - lo) / span * d.barW, -4)
+  d.mark:SetWidth(math.max(2, (s.to - s.from) / span * d.barW))
+  d.lo:SetText(tostring(lo))
+  d.hi:SetText(tostring(hi))
+  d.scale:SetText(string.format(L["orange to %d · yellow to %d · green to %d"], r.yellow, r.green or r.grey, r.grey))
+  local safe = s.safe or s.crafts
+  d.crafts:SetText(
+    safe > s.crafts
+        and string.format(L["%d on average · %d to be ready for bad luck (49 times in 50)"], s.crafts, safe)
+      or string.format(L["%d on average"], s.crafts)
+  )
+  local mats = {}
+  for _, rg in ipairs(r.reagents) do
+    mats[#mats + 1] = rg[2] .. " " .. itemName(rg[1])
+  end
+  local each = table.concat(mats, ", ")
+  if s.costPerCraft then each = each .. " · " .. money(s.costPerCraft) end
+  if s.vendorEach then each = each .. " · " .. string.format(L["a vendor pays %s"], money(s.vendorEach)) end
+  d.each:SetText(each)
+  local step = {}
+  for _, rg in ipairs(r.reagents) do
+    step[#step + 1] = string.format("%s %d / %d", itemName(rg[1]), have(rg[1]), rg[2] * safe)
+  end
+  d.step:SetText(table.concat(step, " · "))
+end
+
+--- Draws one route row: a craft step, a rank to train or the gap note.
+---@param row table
+---@param s table
+---@param skill number the character's skill now
+local function drawRow(row, s, skill)
+  local craft = s.kind == "craft"
+  local done = craft and skill >= s.to or (s.kind == "rank" and skill > s.from)
+  local current = not done and s.kind ~= "gap" and skill >= s.from and (s.kind == "rank" or skill < s.to)
+  row.icon:SetShown(craft)
+  row.sub:SetShown(craft)
+  row.count:SetShown(craft)
+  row.name:ClearAllPoints()
+  if craft then
+    row.range:SetText(string.format("%d-%d", s.from, s.to))
+    local name, icon = recipeInfo(s.spell)
+    row.icon:SetTexture(icon or "Interface\\Icons\\INV_Misc_QuestionMark")
+    row.name:SetPoint("TOPLEFT", 100, -4)
+    row.name:SetText(name)
+    setColor(row.name, done and T.faint or colourAt(GW.RecipeInfo(state.plan.skillLine, s.spell), s.from))
+    row.sub:SetText(stepSub(s))
+    row.count:SetText("×" .. (s.safe or s.crafts))
+  else
+    row.range:SetText(tostring(s.from))
+    row.name:SetPoint("LEFT", 68, 0)
+    if s.kind == "rank" then
+      row.name:SetText(rankText(s))
+      setColor(row.name, (s.levelShort or current) and T.warnText or T.muted)
+    else
+      row.name:SetText(string.format(L["No known recipe gives points past %d."], s.from))
+      setColor(row.name, T.warnText)
+    end
+  end
+  row.icon:SetDesaturated(done)
+  row:SetAlpha(done and 0.45 or 1)
+  row.tick:SetShown(done and craft)
+  row.cur:SetShown(current or state.open == s)
+  row.bar:SetShown(current)
+end
+
+--- Draws the route: rows from the scroll offset down, the open step's details under its row.
 local function renderSteps()
   local plan = state.plan
   local skill = plan and GW.ProfessionSkill(plan.skillLine) or 0
-  local steps = plan and plan.steps or {}
-  for i, row in ipairs(view.steps) do
-    local s = steps[i + state.stepOffset]
-    row.s = s
-    if not s then
-      row:Hide()
-    else
+  local rows = routeRows()
+  state.stepOffset = math.max(0, math.min(state.stepOffset, maxOffset(rows)))
+  view.detail:Hide()
+  local y, i = 0, state.stepOffset + 1
+  for _, row in ipairs(view.steps) do
+    local s = rows[i]
+    if s and y + rowHeight(s) - (state.open == s and DETAIL_H or 0) <= STEP_AREA then
+      local h = s.kind == "craft" and CRAFT_H or LINE_H
+      row.s = s
+      row:ClearAllPoints()
+      row:SetPoint("TOPLEFT", view.routeList, "TOPLEFT", 0, -y)
+      row:SetHeight(h)
+      drawRow(row, s, skill)
       row:Show()
-      local done = s.kind == "craft" and skill >= s.to or (s.kind == "rank" and skill > s.from)
-      local current = not done and skill >= s.from and (s.kind == "rank" or skill < s.to)
-      row.range:SetText(s.kind == "rank" and tostring(s.from) or string.format("%d-%d", s.from, s.to))
-      if s.kind == "rank" then
-        row.icon:SetTexture("Interface\\Icons\\INV_Misc_Book_09")
-        row.name:SetText(string.format(L["%s rank"], (RANK_NAMES[s.rank.name] or s.rank.name)))
-      else
-        local name, icon = recipeInfo(s.spell)
-        row.icon:SetTexture(icon or "Interface\\Icons\\INV_Misc_QuestionMark")
-        local safe = s.safe or s.crafts
-        row.name:SetText(
-          safe > s.crafts and string.format(L["%d× %s (%d on average)"], safe, name, s.crafts)
-            or string.format("%d× %s", safe, name)
-        )
+      y = y + h
+      if state.open == s and y + DETAIL_H <= STEP_AREA then
+        view.detail:ClearAllPoints()
+        view.detail:SetPoint("TOPLEFT", view.routeList, "TOPLEFT", 0, -y)
+        fillDetail(view.detail, s)
+        view.detail:Show()
+        y = y + DETAIL_H
       end
-      local sub, subColor = stepSub(s)
-      row.sub:SetText(sub)
-      setColor(row.sub, subColor)
-      -- Not learned yet: greyed, so it's clear it has to be learned first.
-      local unlearned = s.kind == "craft" and s.learn ~= nil
-      setColor(row.name, done and GREY or (unlearned and GREY or (s.kind == "rank" and GOLD or WHITE)))
-      row.icon:SetDesaturated(unlearned or done)
-      row:SetAlpha(done and 0.45 or 1)
-      row.tick:SetShown(done)
-      row.cur:SetShown(current)
+      i = i + 1
+    else
+      row.s = nil
+      row:Hide()
+      i = rows[i] and #rows + 1 or i -- the page is full: no more rows below
     end
   end
+  view.routeFoot:SetText(
+    state.open and L["Click the step again to close it"] or L["Click a step for its materials and odds"]
+  )
 end
 
---- Draws the shopping side: need / have / buy per material and the totals.
+--- Opens a step's details (or closes them), scrolling so they fit.
+---@param s table
+local function toggleStep(s)
+  state.open = state.open ~= s and s or nil
+  if state.open then
+    local rows = routeRows()
+    for idx, r in ipairs(rows) do
+      if r == s then
+        -- scroll down until the step and its details fit on the card
+        local function bottom()
+          local h = 0
+          for k = state.stepOffset + 1, idx do
+            h = h + rowHeight(rows[k])
+          end
+          return h
+        end
+        while bottom() > STEP_AREA and state.stepOffset < idx - 1 do
+          state.stepOffset = state.stepOffset + 1
+        end
+      end
+    end
+  end
+  renderSteps()
+end
+
+--- Draws the shopping card: have / need and cost per material, and the receipt.
 local function renderShopping()
   local plan = state.plan
   local side = GW.CraftSide()
   local function price(item) return (GW.MaterialPrice(item, side)) end
-  -- Bags and bank (as far as the client knows the bank), like the Sell tab reads its counts.
-  local function have(item)
-    if C_Item and C_Item.GetItemCount then return C_Item.GetItemCount(item, true) or 0 end
-    return GetItemCount and GetItemCount(item, true) or 0
-  end
+  local function listed(item) return GW.LevelListed(item, side) end
   local list, total = {}, 0
   if plan then
-    list, total = GW.LevelPlanShopping(plan, have, price)
+    list, total = GW.LevelPlanShopping(plan, have, price, listed)
   end
   state.shopping = list
+  state.matOffset = math.max(0, math.min(state.matOffset, #list - MAT_ROWS))
   for i, row in ipairs(view.mats) do
     local r = list[i + state.matOffset]
     row.r = r
@@ -248,28 +454,98 @@ local function renderShopping()
       row:Hide()
     else
       row:Show()
+      row.icon:SetTexture(C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(r.item) or 134400)
+      row.name:SetText(itemName(r.item))
       local vendor = GW.VendorSellsFor and GW.VendorSellsFor(r.item)
-      row.name:SetText(itemName(r.item) .. (vendor and (" (" .. L["vendor"] .. ")") or ""))
+      local sub, tone = nil, "faint"
+      if r.listed then
+        sub, tone = string.format(L["only %s listed"], GW.Number and GW.Number(r.listed) or r.listed), "warnText"
+      elseif vendor then
+        sub = L["vendor"]
+      end
+      row.name:ClearAllPoints()
+      if sub then
+        row.name:SetPoint("TOPLEFT", 34, -3)
+        row.sub:SetText(sub)
+        setColor(row.sub, T[tone])
+        row.sub:Show()
+      else
+        row.name:SetPoint("LEFT", 34, 0)
+        row.sub:Hide()
+      end
       row.counts:SetText(string.format("%d / %d", r.have, r.need))
-      setColor(row.counts, r.buy == 0 and GREEN or WHITE)
-      row.cost:SetText(r.buy == 0 and TICK or (r.cost and GW.Money(math.floor(r.cost + 0.5)) or L["no price"]))
+      setColor(row.counts, r.buy == 0 and COLOURS.green or T.text)
+      row.cost:SetText(r.buy == 0 and TICK or (r.cost and money(r.cost) or L["no price"]))
     end
+  end
+  local back = plan and plan.vendorBack or 0
+  view.parts.back:SetShown(back > 0)
+  view.parts.backValue:SetShown(back > 0)
+  local labels = { view.parts.mats, view.parts.training, view.parts.patterns, back > 0 and view.parts.back or nil }
+  for i, l in ipairs(labels) do
+    local y = 76 + (#labels - i) * 18
+    l:ClearAllPoints()
+    l:SetPoint("BOTTOMLEFT", view.shopCard, "BOTTOMLEFT", 12, y)
+    l.value:ClearAllPoints()
+    l.value:SetPoint("BOTTOMRIGHT", view.shopCard, "BOTTOMRIGHT", -12, y)
   end
   if not plan then
     view.total:SetText("")
-    for _, v in ipairs(view.parts) do
+    for _, v in ipairs({ view.parts.matsValue, view.parts.trainingValue, view.parts.patternsValue }) do
       v:SetText("")
     end
     view.unknown:SetText("")
     return
   end
-  local matCost = total - plan.training - (plan.patternCost or 0)
-  view.total:SetText(string.format(L["About %s to reach %d"], GW.Money(math.floor(total + 0.5)), plan.to))
-  view.parts[1]:SetText(GW.Money(math.floor(matCost + 0.5)))
-  view.parts[2]:SetText(GW.Money(plan.training))
-  view.parts[3]:SetText(GW.Money(math.floor((plan.patternCost or 0) + 0.5)))
+  local matCost = total - plan.training - (plan.patternCost or 0) + back
+  view.total:SetText(money(total))
+  view.parts.matsValue:SetText(money(matCost))
+  view.parts.trainingValue:SetText(GW.Money(plan.training))
+  view.parts.patternsValue:SetText(money(plan.patternCost or 0))
+  view.parts.backValue:SetText("-" .. money(back))
+  view.unknown:ClearAllPoints()
+  view.unknown:SetPoint("BOTTOMLEFT", view.shopCard, "BOTTOMLEFT", 12, 76 + #labels * 18)
   local unknown = next(plan.unknownPrices or {}) or plan.unknownTraining or plan.unknownPatterns
   view.unknown:SetText(unknown and L["Some prices are unknown; the total leaves them out."] or "")
+end
+
+--- Draws the summary card: how far, the target, the total, crafts left, what to learn, Re-plan.
+---@param plan GoldwrightLevelPlan|nil
+---@param showStats boolean
+local function renderSummary(plan, showStats)
+  local skillNow = state.line and GW.ProfessionSkill(state.line) or nil
+  local target = state.line and targetOf(state.line) or 300
+  view.title:SetText(GW.ProfessionName() or L["Crafting"])
+  for _, b in ipairs(view.targets) do
+    UI.SetSelected(b, b.target == target)
+    b:SetEnabled(not skillNow or b.target > skillNow)
+  end
+  view.planned:SetText(state.at and string.format(L["planned %s"], GW.Age(state.at)) or "")
+  for _, f in ipairs(view.stats) do
+    f:SetShown(showStats)
+  end
+  if not (plan and showStats) then return end
+  local skill = math.max(skillNow or plan.from, plan.from)
+  view.range:SetText(string.format("%d  %s  %d", skill, ARROW, plan.to))
+  UI.SetBar(view.progress, (skill - plan.from) / math.max(1, plan.to - plan.from))
+  local crafts, patterns, recipes = 0, 0, 0
+  for _, s in ipairs(plan.steps) do
+    if s.kind == "craft" and skill < s.to then crafts = crafts + (s.safe or s.crafts) end
+    if s.kind == "craft" and s.learn and not knowsNow(s.spell) then
+      if s.learn.pattern then
+        patterns = patterns + 1
+      else
+        recipes = recipes + 1
+      end
+    end
+  end
+  view.crafts:SetText(GW.Number and GW.Number(crafts) or tostring(crafts))
+  local learn = {}
+  if patterns > 0 then learn[#learn + 1] = GW.Plural(patterns, "%d pattern", "%d patterns") end
+  if recipes > 0 then learn[#learn + 1] = GW.Plural(recipes, "%d recipe", "%d recipes") end
+  view.learn:SetText(#learn > 0 and table.concat(learn, ", ") or L["Nothing"])
+  local _, total = GW.LevelPlanShopping(plan, have, function(item) return (GW.MaterialPrice(item, GW.CraftSide())) end)
+  view.about:SetText(money(total))
 end
 
 --- Redraws the whole tab.
@@ -292,26 +568,11 @@ local function render()
   view.message:SetText(msg or "")
   view.message:SetShown(msg ~= nil)
   view.body:SetShown(plan ~= nil and msg == nil)
-  view.replan:SetShown(state.line ~= nil)
-  local skillNow = state.line and GW.ProfessionSkill(state.line) or nil
-  local target = state.line and targetOf(state.line) or 300
-  view.planTo:SetShown(state.line ~= nil)
-  for _, b in ipairs(view.targets) do
-    b:SetShown(state.line ~= nil)
-    UI.SetSelected(b, b.target == target)
-    b:SetEnabled(not skillNow or b.target > skillNow)
-  end
-  if not plan then return end
-  view.reach:SetText(string.format(L["To reach %d"], plan.to))
-  local skill = GW.ProfessionSkill(plan.skillLine) or plan.from
-  view.title:SetText(
-    string.format(L["%s: skill %d to %d"], GW.ProfessionName() or L["Crafting"], math.max(skill, plan.from), plan.to)
-  )
-  local note = state.at
-      and string.format(L["Planned %s with the prices then; the plan stays until you re-plan."], GW.Age(state.at))
-    or ""
-  if plan.gap then note = note .. " " .. string.format(L["No known recipe gives points past %d."], plan.gap) end
-  view.note:SetText(note)
+  view.summary:SetShown(state.line ~= nil)
+  view.routeNote:SetShown(plan ~= nil and msg == nil)
+  renderSummary(plan, msg == nil)
+  if not plan or msg then return end
+  view.routeNote:SetText(ROUTE_NOTES[plan.route or "cheapest"] or ROUTE_NOTES.cheapest) -- older plans: cheapest
   renderSteps()
   renderShopping()
 end
@@ -347,32 +608,51 @@ local function makeShoppingList()
   GW.Print(string.format(L['Shopping list "%s" ready: run it at the auction house, Shopping tab.'], list.name))
 end
 
---- Builds the tab inside `parent` (the Crafting window's inset).
----@param parent table
-local function create(parent)
-  view = CreateFrame("Frame", nil, parent)
-  view:SetAllPoints()
+--- A stat in the summary card: a muted label with the value under it.
+---@param card table
+---@param label string
+---@param x number
+---@return table value fontString
+local function stat(card, label, x)
+  local l = UI.Text(card, "GameFontHighlightSmall", "muted", "LEFT")
+  l:SetPoint("TOPLEFT", x, -12)
+  l:SetText(label)
+  local v = UI.Text(card, "GameFontHighlight", "text", "LEFT")
+  v:SetPoint("TOPLEFT", x, -32)
+  v:SetWordWrap(false)
+  view.stats[#view.stats + 1] = l
+  view.stats[#view.stats + 1] = v
+  return v
+end
 
-  view.message = fs(view, "GameFontHighlight", "CENTER")
-  view.message:SetPoint("TOP", 0, -120)
-  view.message:SetWidth(520)
-
-  view.replan = UI.Button(view, L["Re-plan with Today's Prices"], 200, 22, function()
-    replan()
-    render()
-  end)
-  view.replan:SetPoint("TOPRIGHT", -10, -8)
+--- Builds the summary card.
+local function buildSummary()
+  local card = UI.Card(view)
+  view.summary = card
+  card:SetPoint("TOPLEFT", 6, -6)
+  card:SetPoint("TOPRIGHT", -6, -6)
+  card:SetHeight(SUMMARY_H)
+  view.stats = {}
+  view.title = UI.Caption(card, L["Crafting"], 12, -9)
+  view.range = UI.Text(card, "GameFontHighlightLarge", "text", "LEFT")
+  view.range:SetPoint("TOPLEFT", 12, -28)
+  view.stats[#view.stats + 1] = view.range
+  view.progress = UI.Bar(card, 150, 4)
+  view.progress:SetPoint("TOPLEFT", 12, -53)
+  view.stats[#view.stats + 1] = view.progress
 
   -- the skill to plan up to (#31): only the ones above your skill can be picked
+  view.planTo = UI.Text(card, "GameFontHighlightSmall", "muted", "LEFT")
+  view.planTo:SetPoint("TOPLEFT", 204, -12)
+  view.planTo:SetText(L["Plan to"])
   view.targets = {}
-  local right = view.replan
-  for i = #TARGETS, 1, -1 do
-    local b = UI.NewToggleButton(view)
-    b:SetSize(40, 22)
+  for i, t in ipairs(TARGETS) do
+    local b = UI.NewToggleButton(card)
+    b:SetSize(34, 20)
     b:SetNormalFontObject("GameFontHighlightSmall")
-    b:SetText(tostring(TARGETS[i]))
-    b:SetPoint("RIGHT", right, "LEFT", i == #TARGETS and -10 or -2, 0)
-    b.target = TARGETS[i]
+    b:SetText(tostring(t))
+    b:SetPoint("TOPLEFT", 204 + (i - 1) * 36, -30)
+    b.target = t
     b:SetScript("OnClick", function()
       if not state.line then return end
       GoldwrightDB.levelTargets = GoldwrightDB.levelTargets or {}
@@ -381,32 +661,60 @@ local function create(parent)
       render()
     end)
     view.targets[i] = b
-    right = b
   end
-  view.planTo = fs(view, "GameFontHighlightSmall", "RIGHT")
-  view.planTo:SetPoint("RIGHT", right, "LEFT", -6, 0)
-  view.planTo:SetText(L["Plan to"])
+  view.about = stat(card, L["About"], 356)
+  view.about:SetWidth(104)
+  view.crafts = stat(card, L["Crafts"], 466)
+  view.learn = stat(card, L["To learn"], 520)
+  -- smaller, and two lines when it needs them ("4 patterns, 6 recipes"), clear of Re-plan
+  view.learn:SetFontObject("GameFontHighlightSmall")
+  setColor(view.learn, T.text) -- a font object brings its own colour
+  view.learn:SetWidth(INNER_W - 12 - 520 - 120)
+  view.learn:SetWordWrap(true)
 
-  local body = CreateFrame("Frame", nil, view)
-  body:SetAllPoints()
-  view.body = body
-  view.title = fs(body, "GameFontNormalLarge", "LEFT")
-  view.title:SetPoint("TOPLEFT", 10, -10)
-  view.title:SetWidth(STEP_W)
-  view.title:SetWordWrap(false)
-  view.note = fs(body, "GameFontDisableSmall", "LEFT")
-  view.note:SetPoint("TOPLEFT", 10, -32)
-  view.note:SetWidth((GW.CRAFT_INNER_W or 764) - 24)
-  view.note:SetWordWrap(false)
+  view.replan = UI.Button(card, L["Re-plan"], 96, 22, function()
+    replan()
+    render()
+  end)
+  view.replan:SetPoint("TOPRIGHT", -12, -10)
+  view.replan:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOMRIGHT")
+    GameTooltip:SetText(L["Re-plan with Today's Prices"])
+    GameTooltip:AddLine(
+      L["The plan stays as it is while you buy and craft, so it never changes under you. Re-plan when prices have moved or you changed something."],
+      1,
+      1,
+      1,
+      true
+    )
+    GameTooltip:Show()
+  end)
+  view.replan:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  view.planned = UI.Text(card, "GameFontDisableSmall", "faint", "RIGHT")
+  view.planned:SetPoint("TOPRIGHT", -12, -38)
+end
 
-  -- steps (left)
-  local list = CreateFrame("Frame", nil, body)
-  list:SetPoint("TOPLEFT", 6, -50)
-  list:SetSize(STEP_W, STEP_ROWS * STEP_H)
+--- Builds the route card: the rows, the details of an open step, the hint at the foot.
+---@param body table
+local function buildRoute(body)
+  local card = UI.Card(body)
+  card:SetPoint("TOPLEFT", 6, CARDS_TOP)
+  card:SetPoint("BOTTOMLEFT", 6, 6)
+  card:SetWidth(STEP_W)
+  UI.Caption(card, L["Route"], 12, -9)
+  local head = UI.Text(card, "GameFontDisableSmall", "faint", "RIGHT")
+  head:SetPoint("TOPRIGHT", -14, -11)
+  head:SetText(L["crafts"])
+  view.routeFoot = UI.Text(card, "GameFontDisableSmall", "faint", "LEFT")
+  view.routeFoot:SetPoint("BOTTOMLEFT", 12, 7)
+
+  local list = CreateFrame("Frame", nil, card)
+  list:SetPoint("TOPLEFT", 1, -LIST_TOP)
+  list:SetSize(STEP_W - 2, STEP_AREA)
+  view.routeList = list
   list:EnableMouseWheel(true)
   list:SetScript("OnMouseWheel", function(_, delta)
-    local n = state.plan and #state.plan.steps or 0
-    state.stepOffset = math.max(0, math.min(state.stepOffset - delta, math.max(0, n - STEP_ROWS)))
+    state.stepOffset = math.max(0, state.stepOffset - delta) -- renderSteps keeps it from scrolling past the end
     renderSteps()
   end)
   if GW.Gamepad then
@@ -415,92 +723,112 @@ local function create(parent)
   view.steps = {}
   for i = 1, STEP_ROWS do
     local row = CreateFrame("Button", nil, list)
-    row:SetSize(STEP_W, STEP_H)
-    row:SetPoint("TOPLEFT", 0, -(i - 1) * STEP_H)
-    UI.Stripe(row, i)
+    row:SetSize(STEP_W - 2, CRAFT_H)
+    local line = UI.Rule(row, "rowLine")
+    line:SetPoint("TOPLEFT")
+    line:SetPoint("TOPRIGHT")
+    line:SetHeight(1)
+    local lit = row:CreateTexture(nil, "HIGHLIGHT")
+    lit:SetAllPoints()
+    lit:SetColorTexture(T.hover[1], T.hover[2], T.hover[3], T.hover[4])
     row.cur = row:CreateTexture(nil, "BACKGROUND")
     row.cur:SetAllPoints()
-    row.cur:SetColorTexture(0.24, 0.37, 0.66, 0.35)
+    row.cur:SetColorTexture(T.selected[1], T.selected[2], T.selected[3], T.selected[4])
     row.cur:Hide()
-    row.range = fs(row, "GameFontNormalSmall", "RIGHT")
-    row.range:SetPoint("LEFT", 0, 0)
-    row.range:SetWidth(56)
+    row.bar = row:CreateTexture(nil, "ARTWORK")
+    row.bar:SetPoint("TOPLEFT")
+    row.bar:SetPoint("BOTTOMLEFT")
+    row.bar:SetWidth(2)
+    row.bar:SetColorTexture(T.gold[1], T.gold[2], T.gold[3], 1)
+    row.bar:Hide()
+    row.range = UI.Text(row, "GameFontHighlightSmall", "muted", "LEFT")
+    row.range:SetPoint("LEFT", 10, 0)
+    row.range:SetWidth(54)
     row.icon = row:CreateTexture(nil, "ARTWORK")
-    row.icon:SetSize(22, 22)
-    row.icon:SetPoint("LEFT", 62, 0)
+    row.icon:SetSize(26, 26)
+    row.icon:SetPoint("LEFT", 66, 0)
     row.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
-    row.tick = fs(row, "GameFontHighlight", "CENTER")
+    row.tick = fs(row, "GameFontHighlight", "CENTER", "OVERLAY")
     row.tick:SetPoint("CENTER", row.icon, "CENTER", 0, 0)
     row.tick:SetText(TICK)
     row.name = fs(row, "GameFontHighlight", "LEFT")
-    row.name:SetPoint("TOPLEFT", 90, -2)
-    row.name:SetWidth(STEP_W - 94)
+    row.name:SetWidth(STEP_W - 100 - 56)
     row.name:SetWordWrap(false)
-    row.sub = fs(row, "GameFontDisableSmall", "LEFT")
-    row.sub:SetPoint("BOTTOMLEFT", 90, 2)
-    row.sub:SetWidth(STEP_W - 94)
+    row.sub = UI.Text(row, "GameFontDisableSmall", "faint", "LEFT")
+    row.sub:SetPoint("BOTTOMLEFT", 100, 5)
+    row.sub:SetWidth(STEP_W - 100 - 56)
     row.sub:SetWordWrap(false)
-    row:SetScript("OnEnter", function(self)
-      local s = self.s
-      if not s then return end
-      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-      if s.kind == "craft" then
-        local r = GW.RecipeInfo(state.plan.skillLine, s.spell)
-        GameTooltip:SetText((recipeInfo(s.spell)))
-        local safe = s.safe or s.crafts
-        GameTooltip:AddLine(string.format(L["Skill %d to %d: about %d crafts"], s.from, s.to, s.crafts), 1, 1, 1)
-        if safe > s.crafts then
-          GameTooltip:AddLine(
-            string.format(
-              L["Yellow recipes don't give a point every time: materials for %d crafts are enough 49 times in 50. Spares sell back."],
-              safe
-            ),
-            0.7,
-            0.7,
-            0.72,
-            true
-          )
-        end
-        for _, rg in ipairs(r and r.reagents or {}) do
-          GameTooltip:AddDoubleLine(itemName(rg[1]), "×" .. rg[2] * safe, 1, 1, 1, 1, 1, 1)
-        end
-        if s.costPerCraft then
-          GameTooltip:AddLine(
-            string.format(L["%s per craft"], GW.Money(math.floor(s.costPerCraft + 0.5))),
-            0.7,
-            0.7,
-            0.72
-          )
-        end
-      else
-        GameTooltip:SetText(string.format(L["%s rank"], (RANK_NAMES[s.rank.name] or s.rank.name)))
-        GameTooltip:AddLine((stepSub(s)), 1, 1, 1, true)
-      end
-      GameTooltip:Show()
+    row.count = fs(row, "GameFontHighlight", "RIGHT")
+    row.count:SetPoint("RIGHT", -12, 0)
+    row.count:SetWidth(50)
+    row:SetScript("OnClick", function(self)
+      if self.s and self.s.kind == "craft" then toggleStep(self.s) end
     end)
-    row:SetScript("OnLeave", function() GameTooltip:Hide() end)
     view.steps[i] = row
   end
 
-  UI.Divider(body, STEP_W + 16)
+  -- An open step's details, under its row.
+  local d = CreateFrame("Frame", nil, list)
+  d:SetSize(STEP_W - 2, DETAIL_H)
+  UI.Flat(d, T.selected)
+  local edge = d:CreateTexture(nil, "ARTWORK")
+  edge:SetPoint("TOPLEFT")
+  edge:SetPoint("BOTTOMLEFT")
+  edge:SetWidth(2)
+  edge:SetColorTexture(T.gold[1], T.gold[2], T.gold[3], 1)
+  d.barW = STEP_W - 2 - 24
+  d.zones = {}
+  for i, c in ipairs({ COLOURS.orange, COLOURS.yellow, COLOURS.green, COLOURS.grey }) do
+    local z = d:CreateTexture(nil, "ARTWORK")
+    z:SetHeight(6)
+    z:SetColorTexture(c[1], c[2], c[3], 0.8)
+    d.zones[i] = z
+  end
+  d.mark = d:CreateTexture(nil, "OVERLAY")
+  d.mark:SetHeight(10)
+  d.mark:SetColorTexture(1, 1, 1, 0.45)
+  d.lo = UI.Text(d, "GameFontDisableSmall", "faint", "LEFT")
+  d.lo:SetPoint("TOPLEFT", 12, -15)
+  d.hi = UI.Text(d, "GameFontDisableSmall", "faint", "RIGHT")
+  d.hi:SetPoint("TOPRIGHT", -12, -15)
+  d.scale = UI.Text(d, "GameFontDisableSmall", "faint", "CENTER")
+  d.scale:SetPoint("TOP", 0, -15)
+  local function line(label, y)
+    local l = UI.Text(d, "GameFontHighlightSmall", "muted", "LEFT")
+    l:SetPoint("TOPLEFT", 12, y)
+    l:SetText(label)
+    local v = UI.Text(d, "GameFontHighlightSmall", "text", "LEFT")
+    v:SetPoint("TOPLEFT", 92, y)
+    v:SetWidth(STEP_W - 2 - 92 - 10)
+    v:SetWordWrap(false)
+    return v
+  end
+  d.crafts = line(L["Crafts"], -30)
+  d.each = line(L["Each craft"], -45)
+  d.step = line(L["For this step"], -60)
+  d:Hide()
+  view.detail = d
+end
 
-  -- shopping (right)
-  local x = STEP_W + 28
-  local w = (GW.CRAFT_INNER_W or 764) - x - 16
-  local COST_W, COUNT_W = 110, 66 -- money with coin icons needs ~110 px ("36g 44s 57c")
-  view.reach = UI.Header(body, string.format(L["To reach %d"], 300), x, -50)
-  local cols = fs(body, "GameFontDisableSmall", "RIGHT")
-  cols:SetPoint("TOPRIGHT", body, "TOPLEFT", x + w - COST_W - 4, -52)
-  cols:SetText(L["have / need"])
-  view.toReach = cols
+--- Builds the shopping card: the materials, the receipt and Make Shopping List.
+---@param body table
+local function buildShopping(body)
+  local card = UI.Card(body)
+  view.shopCard = card
+  card:SetPoint("TOPLEFT", SHOP_X, CARDS_TOP)
+  card:SetPoint("BOTTOMRIGHT", -6, 6)
+  UI.Caption(card, L["Shopping list"], 12, -9)
+  local head = UI.Text(card, "GameFontDisableSmall", "faint", "RIGHT")
+  head:SetPoint("TOPRIGHT", -(12 + COST_W), -11)
+  head:SetText(L["have / need"])
+
   view.mats = {}
-  local mats = CreateFrame("Frame", nil, body)
-  mats:SetPoint("TOPLEFT", x, -70)
-  mats:SetSize(w, MAT_ROWS * MAT_H)
+  local mats = CreateFrame("Frame", nil, card)
+  mats:SetPoint("TOPLEFT", 1, -LIST_TOP)
+  mats:SetSize(SHOP_W - 2, MAT_ROWS * MAT_H)
   mats:EnableMouseWheel(true)
   mats:SetScript("OnMouseWheel", function(_, delta)
-    local n = state.shopping and #state.shopping or 0
-    state.matOffset = math.max(0, math.min(state.matOffset - delta, math.max(0, n - MAT_ROWS)))
+    state.matOffset = math.max(0, state.matOffset - delta) -- renderShopping keeps it from scrolling past the end
     renderShopping()
   end)
   if GW.Gamepad then
@@ -508,55 +836,103 @@ local function create(parent)
   end -- the D-pad scrolls it too (#57)
   for i = 1, MAT_ROWS do
     local m = CreateFrame("Frame", nil, mats)
-    m:SetSize(w, MAT_H)
+    m:SetSize(SHOP_W - 2, MAT_H)
     m:SetPoint("TOPLEFT", 0, -(i - 1) * MAT_H)
+    local line = UI.Rule(m, "rowLine")
+    line:SetPoint("TOPLEFT")
+    line:SetPoint("TOPRIGHT")
+    line:SetHeight(1)
+    m.icon = m:CreateTexture(nil, "ARTWORK")
+    m.icon:SetSize(18, 18)
+    m.icon:SetPoint("LEFT", 10, 0)
+    m.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
     m.name = fs(m, "GameFontHighlightSmall", "LEFT")
-    m.name:SetPoint("LEFT", 0, 0)
-    m.name:SetWidth(w - COST_W - COUNT_W - 8)
+    m.name:SetWidth(SHOP_W - 34 - COST_W - COUNT_W - 14)
     m.name:SetWordWrap(false)
+    m.sub = UI.Text(m, "GameFontDisableSmall", "faint", "LEFT")
+    m.sub:SetPoint("BOTTOMLEFT", 34, 2)
+    m.sub:SetWidth(SHOP_W - 34 - COST_W - COUNT_W - 14)
+    m.sub:SetWordWrap(false)
     m.counts = fs(m, "GameFontHighlightSmall", "RIGHT")
-    m.counts:SetPoint("RIGHT", -(COST_W + 4), 0)
+    m.counts:SetPoint("RIGHT", -(COST_W + 12), 0)
     m.counts:SetWidth(COUNT_W)
     m.cost = fs(m, "GameFontHighlightSmall", "RIGHT")
-    m.cost:SetPoint("RIGHT", 0, 0)
+    m.cost:SetPoint("RIGHT", -10, 0)
     m.cost:SetWidth(COST_W)
     m.cost:SetWordWrap(false)
+    -- the item's own tooltip, like the shopping list's rows (#62)
+    m:EnableMouse(true)
+    m:SetScript("OnEnter", function(self)
+      if not self.r then return end
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:SetItemByID(self.r.item)
+      GameTooltip:Show()
+    end)
+    m:SetScript("OnLeave", function() GameTooltip:Hide() end)
     view.mats[i] = m
   end
-  -- Totals: the headline, then one row per part (label left, amount right), then a note.
-  local ty = -70 - MAT_ROWS * MAT_H - 8
-  view.total = fs(body, "GameFontNormal", "LEFT")
-  view.total:SetPoint("TOPLEFT", x, ty)
-  view.total:SetWidth(w)
-  view.total:SetWordWrap(false)
-  view.parts = {}
-  for i, label in ipairs({ L["Materials"], L["Training and books"], L["Patterns"] }) do
-    local l = fs(body, "GameFontHighlightSmall", "LEFT")
-    l:SetPoint("TOPLEFT", x, ty - 6 - i * 16)
-    l:SetText(label)
-    setColor(l, GREY)
-    local v = fs(body, "GameFontHighlightSmall", "RIGHT")
-    v:SetPoint("TOPRIGHT", body, "TOPLEFT", x + w, ty - 6 - i * 16)
-    v:SetWidth(COST_W)
-    v:SetWordWrap(false)
-    view.parts[i] = v
-  end
-  view.unknown = fs(body, "GameFontDisableSmall", "LEFT")
-  view.unknown:SetPoint("TOPLEFT", x, ty - 6 - 4 * 16 - 2)
-  view.unknown:SetWidth(w)
-  view.shop = UI.Button(body, L["Make Shopping List"], 160, 22, makeShoppingList)
-  view.shop:SetPoint("BOTTOMLEFT", body, "BOTTOMLEFT", x, 8)
 
-  -- The bags change while levelling: the have / buy column follows; the skill moves the steps.
+  -- The receipt: one row per part (label left, amount right), the total under a line.
+  view.parts = {}
+  local function part(key, label)
+    local l = UI.Text(card, "GameFontHighlightSmall", "muted", "LEFT")
+    l:SetText(label)
+    local v = fs(card, "GameFontHighlightSmall", "RIGHT")
+    v:SetWidth(COST_W + 20)
+    v:SetWordWrap(false)
+    l.value = v
+    view.parts[key], view.parts[key .. "Value"] = l, v
+  end
+  part("mats", L["Materials"])
+  part("training", L["Training and books"])
+  part("patterns", L["Patterns"])
+  part("back", L["Sell what you make to a vendor"])
+  local rule = UI.Rule(card)
+  rule:SetPoint("BOTTOMLEFT", 12, 70)
+  rule:SetPoint("BOTTOMRIGHT", -12, 70)
+  rule:SetHeight(1)
+  local about = UI.Text(card, "GameFontNormal", "label", "LEFT")
+  about:SetPoint("BOTTOMLEFT", 12, 48)
+  about:SetText(L["About"])
+  view.total = fs(card, "GameFontHighlight", "RIGHT")
+  view.total:SetPoint("BOTTOMRIGHT", -12, 48)
+  view.total:SetWidth(COST_W + 40)
+  view.total:SetWordWrap(false)
+  view.unknown = UI.Text(card, "GameFontDisableSmall", "faint", "LEFT")
+  view.unknown:SetWidth(SHOP_W - 24)
+  view.shop = UI.PrimaryButton(card, L["Make Shopping List"], SHOP_W - 24, 26, makeShoppingList)
+  view.shop:SetPoint("BOTTOMLEFT", 12, 10)
+end
+
+--- Builds the tab inside `parent` (the Crafting window's inset).
+---@param parent table
+local function create(parent)
+  T = UI.Tokens()
+  view = CreateFrame("Frame", nil, parent)
+  view:SetAllPoints()
+
+  buildSummary()
+  view.message = fs(view, "GameFontHighlight", "CENTER")
+  view.message:SetPoint("TOP", 0, -140)
+  view.message:SetWidth(520)
+
+  local body = CreateFrame("Frame", nil, view)
+  body:SetAllPoints()
+  view.body = body
+  buildRoute(body)
+  buildShopping(body)
+
+  -- The route in use, on the window's status line (right; the prices' source is on the left).
+  view.routeNote = UI.Text(view, "GameFontDisableSmall", "faint", "RIGHT")
+  view.routeNote:SetPoint("BOTTOMRIGHT", view, "BOTTOMRIGHT", -6, -20)
+
+  -- The bags change while levelling: the have / need column follows; the skill moves the steps.
   local ev = CreateFrame("Frame")
   for _, e in ipairs({ "BAG_UPDATE_DELAYED", "SKILL_LINES_CHANGED", "TRADE_SKILL_LIST_UPDATE" }) do
     pcall(ev.RegisterEvent, ev, e)
   end
   ev:SetScript("OnEvent", function()
-    if view:IsShown() and state.plan then
-      renderSteps()
-      renderShopping()
-    end
+    if view:IsShown() and state.plan then render() end
   end)
 end
 
@@ -571,7 +947,7 @@ function GW.LevelView.Show(parent)
     local skill = GW.ProfessionSkill(state.plan.skillLine) or state.plan.from
     for i, s in ipairs(state.plan.steps) do
       if s.kind == "craft" and skill < s.to then
-        state.stepOffset = math.max(0, math.min(i - 2, #state.plan.steps - STEP_ROWS))
+        state.stepOffset = math.max(0, i - 2)
         break
       end
     end

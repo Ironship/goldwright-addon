@@ -1183,6 +1183,8 @@ local function renderList(list)
     if e then
       row:Show()
       row.name:SetText(e.itemID and entryName(e) or string.format(L["%s  |cff9a9aa2(not found yet)|r"], entryName(e)))
+      local icon = e.itemID and C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(e.itemID)
+      row.icon:SetTexture(icon or 134400) -- the question mark until the item is known
       local max = GW.EntryMax(e)
       row.max:SetText(
         e.maxPct and (e.maxPct .. "%" .. (max and (" · " .. GW.Money(max)) or ""))
@@ -1886,6 +1888,109 @@ local function buildListPage(p)
     b:SetScript("OnEnterPressed", doAdd)
   end
 
+  -- Suggestions as you type in the Item box (#64), from the same names as the Buy tab's lookup.
+  -- Picking one puts its link in the box (as Shift-clicking it in your bags does) and moves on to
+  -- Max price.
+  local SUGGEST, SUGGEST_H = 5, 24
+  local tk = UI.Tokens()
+  local card = tk.card
+  local drop = UI.Flat(CreateFrame("Frame", nil, p), { card[1], card[2], card[3], 0.97 }, tk.cardBorder)
+  drop:SetPoint("TOPLEFT", view.addBox, "BOTTOMLEFT", -6, -2)
+  drop:SetPoint("TOPRIGHT", view.addBox, "BOTTOMRIGHT", 0, -2)
+  drop:SetFrameStrata("DIALOG") -- over the list below it
+  view.drop = drop
+  local matches, hl = {}, 1
+  local function pick(m)
+    if not m then return end
+    drop:Hide()
+    view.addBox:SetText(string.format("|cffffffff|Hitem:%d::::|h[%s]|h|r", m.id, m.name))
+    view.addMax:SetFocus()
+  end
+  drop.rows = {}
+  for i = 1, SUGGEST do
+    local row = CreateFrame("Button", nil, drop)
+    row:SetSize(362, SUGGEST_H)
+    row:SetPoint("TOPLEFT", 2, -2 - (i - 1) * SUGGEST_H)
+    local lit = row:CreateTexture(nil, "HIGHLIGHT")
+    lit:SetAllPoints()
+    lit:SetColorTexture(tk.hover[1], tk.hover[2], tk.hover[3], tk.hover[4])
+    row.sel = row:CreateTexture(nil, "BACKGROUND")
+    row.sel:SetAllPoints()
+    row.sel:SetColorTexture(tk.selected[1], tk.selected[2], tk.selected[3], tk.selected[4])
+    row.icon = row:CreateTexture(nil, "ARTWORK")
+    row.icon:SetSize(18, 18)
+    row.icon:SetPoint("LEFT", 8, 0)
+    row.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+    row.name = fs(row, "GameFontHighlightSmall", "LEFT")
+    row.name:SetPoint("LEFT", 32, 0)
+    row.name:SetWidth(320)
+    row.name:SetWordWrap(false)
+    row:SetScript("OnClick", function() pick(matches[i]) end)
+    drop.rows[i] = row
+  end
+  drop.note = fs(drop, "GameFontDisableSmall", "LEFT")
+  drop.note:SetWidth(340)
+  drop.note:SetText(L["Update Goldwright Data, then restart the game, to search every item."])
+  drop:Hide()
+
+  local addBox = view.addBox
+  local function renderDrop()
+    local typed = addBox:GetText() or ""
+    local isLink = typed:find("|H", 1, true) ~= nil -- a picked or Shift-clicked item: nothing to suggest
+    matches = (typed ~= "" and not isLink) and GW.ItemNames.Match(typed, SUGGEST) or {}
+    hl = math.max(1, math.min(hl, #matches))
+    for i, row in ipairs(drop.rows) do
+      local m = matches[i]
+      if m then
+        row.icon:SetTexture(C_Item and C_Item.GetItemIconByID and C_Item.GetItemIconByID(m.id) or 134400)
+        row.name:SetText(m.name)
+        row.sel:SetShown(i == hl)
+        row:Show()
+      else
+        row:Hide()
+      end
+    end
+    local noNames = typed ~= "" and not isLink and not GW.ItemNames.FromData()
+    local n = #matches
+    drop.note:ClearAllPoints()
+    drop.note:SetPoint("TOPLEFT", 10, -(2 + n * SUGGEST_H + 4))
+    drop.note:SetShown(noNames)
+    drop:SetHeight(math.max(1, n) * SUGGEST_H + (noNames and 30 or 0) + 4)
+    drop:SetShown((n > 0 or noNames) and addBox:HasFocus())
+  end
+  addBox:SetScript("OnTextChanged", function(self)
+    self.placeholder:SetShown((self:GetText() or "") == "")
+    hl = 1
+    renderDrop()
+  end)
+  addBox:SetScript("OnEditFocusGained", renderDrop)
+  addBox:SetScript("OnEditFocusLost", function()
+    -- a click on a suggestion lands after the focus left: hide on the next frame
+    C_Timer.After(0.2, function()
+      if not addBox:HasFocus() then drop:Hide() end
+    end)
+  end)
+  addBox:SetScript("OnArrowPressed", function(_, key)
+    if #matches == 0 then return end
+    if key == "DOWN" then
+      hl = hl % #matches + 1
+    elseif key == "UP" then
+      hl = (hl - 2) % #matches + 1
+    end
+    renderDrop()
+  end)
+  addBox:SetScript("OnEnterPressed", function()
+    if drop:IsShown() and matches[hl] then return pick(matches[hl]) end
+    doAdd()
+  end)
+  addBox:SetScript("OnEscapePressed", function(self)
+    if drop:IsShown() then
+      drop:Hide()
+    else
+      self:ClearFocus()
+    end
+  end)
+
   for _, c in ipairs({
     { L["Item"], 16 },
     { L["Max price"], 304 },
@@ -1914,10 +2019,36 @@ local function buildListPage(p)
     row:SetSize(968, ROW_H)
     row:SetPoint("TOPLEFT", 0, -(i - 1) * ROW_H)
     UI.Stripe(row, i)
+    -- the item's icon and name; hovering either shows the game's item tooltip (#62)
+    row.icon = row:CreateTexture(nil, "ARTWORK")
+    row.icon:SetSize(20, 20)
+    row.icon:SetPoint("LEFT", 8, 0)
     row.name = fs(row, "GameFontHighlight", "LEFT")
-    row.name:SetPoint("LEFT", 8, 0)
-    row.name:SetWidth(280)
+    row.name:SetPoint("LEFT", 34, 0)
+    row.name:SetWidth(254)
     row.name:SetWordWrap(false)
+    row.hover = CreateFrame("Frame", nil, row)
+    row.hover:SetPoint("TOPLEFT", 4, 0)
+    row.hover:SetSize(286, ROW_H)
+    row.hover:EnableMouse(true)
+    row.hover:SetScript("OnEnter", function(self)
+      -- pressing or releasing Shift while hovering redraws it, like the Sell tab's bag list
+      self.hovered = true
+      self:RegisterEvent("MODIFIER_STATE_CHANGED")
+      local e = row.e
+      if not (e and e.itemID) then return end
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:SetItemByID(e.itemID)
+      GameTooltip:Show()
+    end)
+    row.hover:SetScript("OnLeave", function(self)
+      self.hovered = nil
+      self:UnregisterEvent("MODIFIER_STATE_CHANGED")
+      GameTooltip:Hide()
+    end)
+    row.hover:SetScript("OnEvent", function(self)
+      if self.hovered and self:IsVisible() then self:GetScript("OnEnter")(self) end
+    end)
     row.max = fs(row, "GameFontHighlightSmall", "LEFT")
     row.max:SetPoint("LEFT", 296, 0)
     -- Want is editable in place: Enter or clicking away saves it and checks the item again.

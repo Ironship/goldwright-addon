@@ -29,6 +29,7 @@ local SAME_MAIL_SECONDS = 24 * 3600
 
 local pending -- counts read since the last mailbox summary: { sold, net, expired, cancelled, bought, spent }
 local byName -- tooltip lookup: item name -> GW.LedgerItems entry; nil = rebuild on next use
+local boughtByName -- tooltip lookup: item name -> what you bought of it (#63); nil = rebuild on next use
 local prunedThisSession -- old events were folded into monthly totals this session
 
 --- Event kinds as one letter, in saved lines and exports (upper case = imported from an export).
@@ -215,7 +216,7 @@ function GW.PruneLedger(now)
     end
   end
   d.events = keep
-  byName = nil
+  byName, boughtByName = nil, nil
 end
 
 --- What one mailbox slot holds for the record, or nil for other mail.
@@ -402,7 +403,7 @@ function GW.ReadLedgerMail()
     if nth[s] + (visit.gone[s] or 0) > math.max(visit.base[s] or 0, visit.seen[s] or 0) then
       e.char = char
       if claimImported(d, e) then
-        byName = nil
+        byName, boughtByName = nil, nil
       else
         fresh[#fresh + 1] = e
         pending = pending or { sold = 0, net = 0, expired = 0, cancelled = 0, bought = 0, spent = 0 }
@@ -447,7 +448,7 @@ function GW.ReadLedgerMail()
       end
       table.insert(events, pos + 1, e)
     end
-    byName = nil
+    byName, boughtByName = nil, nil
     if d.events[1].t < now - GW.LEDGER_DAYS * 86400 then GW.PruneLedger(now) end
     GW.Log("ledger: %d new auction mail(s)", #fresh)
     if GW.OnLedgerChanged then GW.OnLedgerChanged() end
@@ -556,7 +557,7 @@ function GW.ImportLedger(text)
   end
   if added > 0 then
     table.sort(d.events, byTime)
-    byName = nil
+    byName, boughtByName = nil, nil
     GW.Log("ledger: imported %d, skipped %d already here", added, skipped)
     if GW.OnLedgerChanged then GW.OnLedgerChanged() end
   end
@@ -654,6 +655,34 @@ function GW.LedgerTooltipInfo(name)
     byName = built
   end
   return byName[name]
+end
+
+--- What you bought of an item in the last LEDGER_DAYS days, for the tooltip's expanded view (#63):
+--- how many in all, and the newest purchase's price for one and its auction house. nil if none.
+---@param name string|nil item name
+---@return { bought: number, lastUnit: number, lastHouse: string|nil }|nil
+function GW.LedgerBoughtInfo(name)
+  if not name then return nil end
+  if not boughtByName then
+    -- Built in a local first, like byName: reading the record can tidy it and clear the cache.
+    local events, built = GW.LedgerEvents(nil), {}
+    for _, e in ipairs(events) do
+      if e.kind == "bought" and e.item and (e.qty or 0) > 0 then
+        local x = built[e.item]
+        if not x then
+          x = { bought = 0 }
+          built[e.item] = x
+        end
+        x.bought = x.bought + e.qty
+        if e.money and (not x.lastAt or e.t >= x.lastAt) then
+          x.lastAt, x.lastUnit, x.lastHouse = e.t, e.money / e.qty, e.house
+        end
+      end
+    end
+    boughtByName = built
+  end
+  local x = boughtByName[name]
+  return x and x.lastUnit and x or nil
 end
 
 --- Your sales of one item at one house, per day (UTC midnight -> units and money before the cut),

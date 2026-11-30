@@ -1,4 +1,5 @@
--- Level up planner: the cheapest route to take a crafting profession from the current skill to 300
+-- Level up planner: the route (cheapest, balanced or fastest, #66) to take a crafting profession from
+-- the current skill to 300
 -- (docs/product/level-up-planner.md §3). GW.LevelPlan is a pure calculation over the recipe table
 -- (RecipeData.lua) and the prices it is given; GW.LevelPlanNow fills those in from the game for
 -- the open profession window. The plan is worked out once and kept: the Level up tab shows it,
@@ -31,6 +32,15 @@ local MAX_DEPTH = 3 -- how deep intermediates are crafted (Light Leather -> Cure
 -- time (2026-11-16: a player following a guide kept walking back across Stormwind for more).
 -- Counts are planned to be enough 49 times in 50: average + 2.054 spreads (normal approximation).
 local SAFE_Z = 2.054
+-- Route styles (#66). Balanced counts every craft as costing this share of the cheapest option's
+-- gold per point, so a recipe that saves a little gold with twice the crafts doesn't win. Fastest
+-- takes the fewest crafts; options within FAST_SAME of each other count as the same, and gold
+-- decides between them.
+local BALANCED_CRAFT = 0.25
+local FAST_SAME = 0.05
+-- Needing more than the auction house has listed (#68): the extra counts this many times its price
+-- while choosing the route (the price climbs through the listings, or there isn't enough).
+local OVER_LISTED = 2
 
 --- Chance that one craft at `skill` gives a skill point: orange (below yellow) always; yellow to
 --- grey falls in a straight line; grey never (classic rule, to confirm in game).
@@ -54,6 +64,7 @@ end
 ---@field learn table|nil { skill, cost, pattern } when the recipe has to be learned first: at a trainer
 ---  (cost nil = unknown), or from a recipe item (pattern = true; only where no trainer recipe gives points)
 ---@field costPerCraft number|nil materials per craft at plan time (nil = a price is missing)
+---@field vendorEach number|nil what a vendor pays for one craft's product (#67; nil = not counted)
 ---@field intermediates table|nil { {spell, crafts}, ... } to craft first for this step
 ---@field rank table|nil GW.PROFESSION_RANKS entry (rank steps)
 ---@field levelShort boolean|nil the character's level is below the rank's
@@ -72,18 +83,27 @@ end
 ---@field patternCost number copper for those patterns (known prices)
 ---@field unknownPatterns boolean a pattern's price is unknown
 ---@field gap number|nil skill at which no recipe gives points any more (plan stops there)
+---@field route string|nil "cheapest", "balanced" or "fastest" (#66; plans from before lack it)
+---@field vendorBack number|nil copper vendors pay for what the steps make (#67)
+---@field badLuck boolean|nil false when the counts are averages (Be ready for bad luck off)
 
 --- Works out the route.
 ---@param o table { skillLine, skill, target (default 300), known = {[spell]=true}, price = fn(item) -> copper|nil,
 ---   specializations = {[spell]=true}, level = character level,
 ---   maxSkill = the current cap (default: from the ranks), spells = list (default GW.RecipeSpells),
 ---   patternPrice = fn(spell, recipe) -> copper|nil (what the recipe item teaching it costs),
----   have = fn(item) -> count already owned (free to the plan until used up; default none) }
+---   have = fn(item) -> count already owned (free to the plan until used up; default none),
+---   route = "cheapest" (default), "balanced" or "fastest" (#66),
+---   vendor = fn(item) -> copper a vendor pays for one (#67; default: not counted),
+---   listed = fn(item) -> units listed at the auction house, nil = unknown or a vendor sells it (#68),
+---   badLuck = false to plan average counts (default: enough 49 times in 50) }
 ---@return GoldwrightLevelPlan plan
 function GW.LevelPlan(o)
   local line, target = o.skillLine, o.target or 300
   local known, specs = o.known or {}, o.specializations or {}
   local price = o.price or function() return nil end
+  local route = (o.route == "balanced" or o.route == "fastest") and o.route or "cheapest"
+  local z = o.badLuck == false and 0 or SAFE_Z
   -- What you already have (bags and bank) counts as free until the plan has used it up, so a recipe
   -- whose materials you own wins while they last (2026-11-16: 13 Wool Cloth in the bags while the
   -- plan sent the player to buy herbs). Read once per item, when the plan first looks at it.
@@ -95,7 +115,7 @@ function GW.LevelPlan(o)
     end
     return stock[item]
   end
-  local recipes, makers = {}, {}
+  local recipes, makers, material = {}, {}, {}
   for _, spell in ipairs(o.spells or GW.RecipeSpells(line)) do
     local r = GW.RecipeInfo(line, spell)
     if r then
@@ -104,7 +124,24 @@ function GW.LevelPlan(o)
         makers[r.item] = makers[r.item] or {}
         table.insert(makers[r.item], r)
       end
+      for _, rg in ipairs(r.reagents) do
+        material[rg[1]] = true
+      end
     end
+  end
+  -- What a vendor pays for one craft's product (#67). Not for products the profession uses as a
+  -- material (Bolts of cloth, cured hides, ...): the plan may need them later, so they aren't sold.
+  local function vendorBack(r)
+    if not o.vendor or not r.item or r.item <= 0 or material[r.item] then return 0 end
+    return (o.vendor(r.item) or 0) * (r.makes or 1)
+  end
+  -- While the route is chosen, buying past what the auction house has listed costs OVER_LISTED
+  -- times the price for the extra (#68). The plan's own totals use the real price.
+  local choosing = true
+  local listedCache = {}
+  local function listedOf(item)
+    if listedCache[item] == nil then listedCache[item] = o.listed and o.listed(item) or false end
+    return listedCache[item] or nil
   end
   local learned = {} -- learned on the way (trainer recipes and patterns the plan picks)
   -- What the pattern (recipe item) for a recipe costs: vendor or auction house (nil = unknown).
@@ -131,21 +168,39 @@ function GW.LevelPlan(o)
     return fallback == true and not r.unknown
   end
 
-  -- Cost of one unit of an item at a skill: buying it, or crafting it when that's cheaper (or the
-  -- only way). Returns cost (nil = unknown) and the recipe to craft it with (nil = buy).
+  -- Cost of one unit of an item at a skill, when `need` of them are wanted: buying it, or crafting
+  -- it when that's cheaper (or the only way). Returns cost (nil = unknown) and the recipe to craft it
+  -- with (nil = buy). What you own is free only when it covers all `need` (#65: 6 Heavy Leather made
+  -- 80 Thick Leather look free to craft, and 20 Medium Leather then made 480 Heavy Leather look free:
+  -- 3,102 Medium Leather for one plan).
+  -- Price per unit when `need` more are wanted: the real price, or while choosing, with the part
+  -- past the listings at OVER_LISTED times (what the plan has bought so far counts first).
+  local function cost(item, need)
+    local p = price(item)
+    if not p or not choosing or need <= 0 then return p end
+    local listed = listedOf(item)
+    if not listed then return p end
+    local bought = math.max(0, -left(item)) -- used past what you own so far
+    local buy = need - math.max(0, left(item))
+    if buy <= 0 then return p end
+    local over = math.max(0, bought + buy - listed) - math.max(0, bought - listed)
+    return p * (1 + (OVER_LISTED - 1) * over / need)
+  end
   local memo
-  local function unitCost(item, skill, depth, seen)
-    local key = item
+  local function unitCost(item, skill, depth, seen, need)
+    need = need or 1
+    local key = item .. ":" .. need
     if memo[key] ~= nil then return memo[key][1], memo[key][2] end
-    local best, via = price(item), nil
-    if left(item) >= 1 then best = 0 end -- yours already: free, and nothing to craft
+    local best, via = cost(item, need), nil
+    if left(item) >= need then best = 0 end -- yours already: free, and nothing to craft
     if best ~= 0 and depth < MAX_DEPTH then
       for _, m in ipairs(makers[item] or {}) do
         if available(m, skill) and not seen[m.spell] then
           seen[m.spell] = true
           local total = 0
+          local crafts = need / (m.makes or 1)
           for _, rg in ipairs(m.reagents) do
-            local c = unitCost(rg[1], skill, depth + 1, seen)
+            local c = unitCost(rg[1], skill, depth + 1, seen, rg[2] * crafts)
             if not c then
               total = nil
               break
@@ -170,8 +225,8 @@ function GW.LevelPlan(o)
   local function craftCost(r, skill, perPoint)
     local total = 0
     for _, rg in ipairs(r.reagents) do
-      local c = unitCost(rg[1], skill, 1, { [r.spell] = true })
-      if c == 0 and perPoint and left(rg[1]) < rg[2] * perPoint then c = price(rg[1]) end
+      local c = unitCost(rg[1], skill, 1, { [r.spell] = true }, rg[2] * (perPoint or 1))
+      if c == 0 and perPoint and left(rg[1]) < rg[2] * perPoint then c = cost(rg[1], rg[2] * perPoint) end
       if not c then return nil end
       total = total + c * rg[2]
     end
@@ -181,7 +236,7 @@ function GW.LevelPlan(o)
   -- added into `into`.
   local function expand(item, count, skill, depth, into)
     memo = {}
-    local _, via = unitCost(item, skill, depth, {})
+    local _, via = unitCost(item, skill, depth, {}, count)
     if via then
       local crafts = math.ceil(count / (via.makes or 1))
       for _, rg in ipairs(via.reagents) do
@@ -198,53 +253,79 @@ function GW.LevelPlan(o)
   end
 
   -- Greedy, one skill point at a time: the recipe with the lowest expected cost per point, counting
-  -- what you spend (materials and training) only. Selling what you make isn't counted: until
+  -- what you spend (materials and training). Selling what you make at the auction house isn't: until
   -- 2026-11-16 it was, and recipes that make several at a time looked nearly free, so the plan
   -- made 1,017 Anti-Venom (and hundreds of nearly grey bandages) to sell into markets that can't
   -- take them; First Aid 5 to 300 cost about 25g up front instead of 16g.
+  --
+  -- What a vendor pays for the product comes off (#67), never below free: unlike auction house
+  -- resale it's fixed and always there. The route style (#66) then weighs crafts against gold.
+  local function pickFrom(cands)
+    -- A recipe with known prices beats one without; green only when nothing orange or yellow is left.
+    local anyKnown, anyColour = false, false
+    for _, c in ipairs(cands) do
+      anyKnown = anyKnown or c.per ~= nil
+    end
+    for _, c in ipairs(cands) do
+      if (c.per ~= nil) == anyKnown and not c.green then anyColour = true end
+    end
+    local class, cheapest = {}, nil
+    for _, c in ipairs(cands) do
+      if (c.per ~= nil) == anyKnown and (c.green == false or not anyColour) then
+        class[#class + 1] = c
+        if c.per and (not cheapest or c.per < cheapest) then cheapest = c.per end
+      end
+    end
+    local craftValue = route == "balanced" and cheapest and BALANCED_CRAFT * cheapest or 0
+    local function better(a, b)
+      if anyKnown then
+        if route == "fastest" and math.abs(a.crafts - b.crafts) > FAST_SAME * math.min(a.crafts, b.crafts) then
+          return a.crafts < b.crafts
+        end
+        local sa, sb = a.per + a.crafts * craftValue, b.per + b.crafts * craftValue
+        if sa ~= sb then return sa < sb end
+      end
+      if a.chance ~= b.chance then return a.chance > b.chance end
+      return a.r.spell < b.r.spell
+    end
+    local best
+    for _, c in ipairs(class) do
+      if not best or better(c, best) then best = c end
+    end
+    return best, anyKnown
+  end
+
   local picks = {}
   local skill = o.skill
   local gap
   while skill < target do
     memo = {}
-    local best, bestCost, bestChance, bestKnown, bestGreen, byPattern
+    local best, byPattern
     for pass = 1, 2 do
+      local cands = {}
       for _, r in ipairs(recipes) do
         local chance = available(r, skill, pass == 2) and GW.SkillUpChance(r, skill) or 0
         if chance > 0 then
-          local cost = craftCost(r, skill, 1 / (chance * (r.skillUps or 1)))
+          local p = chance * (r.skillUps or 1)
+          local c = craftCost(r, skill, 1 / p)
           local per
-          if cost then
-            per = cost / (chance * (r.skillUps or 1))
+          if c then
+            per = math.max(0, c - vendorBack(r)) / p
             if not (known[r.spell] or learned[r.spell]) then
               -- Training cost spread over the points this recipe can still give.
               per = per + (learnCost(r) or 0) / math.max(1, math.min(r.grey, target) - skill)
             end
           end
-          local green = r.green ~= nil and skill >= r.green
-          local better
-          if not best then
-            better = true
-          elseif (per ~= nil) ~= bestKnown then
-            better = per ~= nil -- a recipe with known prices beats one without
-          elseif green ~= bestGreen then
-            better = not green -- green only when nothing orange or yellow is left
-          elseif per and per ~= bestCost then
-            better = per < bestCost
-          elseif chance ~= bestChance then
-            better = chance > bestChance
-          else
-            better = r.spell < best.spell
-          end
-          if better then
-            best, bestCost, bestChance, bestKnown, bestGreen = r, per, chance, per ~= nil, green
-          end
+          cands[#cands + 1] =
+            { r = r, per = per, chance = chance, crafts = 1 / p, green = r.green ~= nil and skill >= r.green }
         end
       end
+      local bestKnown
+      best, bestKnown = pickFrom(cands)
       -- Patterns are looked at only when no trainer or known recipe gives points, or none of those
       -- has a known price (pass 2 sees them all again, so a priced pattern beats them).
       if best and (bestKnown or pass == 2) then
-        byPattern = pass == 2 and not best.trainer and not known[best.spell] and not learned[best.spell]
+        byPattern = pass == 2 and not best.r.trainer and not known[best.r.spell] and not learned[best.r.spell]
         break
       end
     end
@@ -252,21 +333,24 @@ function GW.LevelPlan(o)
       gap = skill
       break
     end
-    if not known[best.spell] then learned[best.spell] = true end
-    local p = bestChance * (best.skillUps or 1)
+    local r = best.r
+    if not known[r.spell] then learned[r.spell] = true end
+    local p = best.chance * (r.skillUps or 1)
     -- Crafts until the point comes: 1/p on average, with spread (1-p)/p^2 (a geometric count).
     picks[#picks + 1] =
-      { r = best, skill = skill, crafts = 1 / p, spread = math.max(0, 1 - p) / (p * p), pattern = byPattern }
-    if o.have then
+      { r = r, skill = skill, crafts = 1 / p, spread = math.max(0, 1 - p) / (p * p), pattern = byPattern }
+    -- What this point uses: from what you own first, then bought (counted against the listings).
+    if o.have or o.listed then
       local mats = {}
-      for _, rg in ipairs(best.reagents) do
+      for _, rg in ipairs(r.reagents) do
         expand(rg[1], rg[2] / p, skill, 1, mats)
       end
       use(mats)
     end
     skill = skill + 1
   end
-  -- The steps below use what you have again from the start, in the same order.
+  -- The steps below use what you have again from the start, in the same order, at real prices.
+  choosing = false
   for item, n in pairs(owned) do
     stock[item] = n
   end
@@ -285,6 +369,9 @@ function GW.LevelPlan(o)
     patterns = {},
     patternCost = 0,
     unknownPatterns = false,
+    route = route,
+    vendorBack = 0,
+    badLuck = z > 0,
   }
   local maxSkill = o.maxSkill
   local ranks = GW.PROFESSION_RANKS_BY_LINE[line] or GW.PROFESSION_RANKS
@@ -329,9 +416,14 @@ function GW.LevelPlan(o)
     end
     step.crafts = math.ceil(expected - 1e-9)
     -- From the rounded average, like the materials below, so a step's count and its materials agree.
-    step.safe = math.ceil(step.crafts + SAFE_Z * math.sqrt(stepSpread) - 1e-9)
+    step.safe = math.ceil(step.crafts + z * math.sqrt(stepSpread) - 1e-9)
     memo = {}
     step.costPerCraft = craftCost(p.r, step.from)
+    local back = vendorBack(p.r)
+    if back > 0 then
+      step.vendorEach = back
+      plan.vendorBack = plan.vendorBack + back * step.crafts
+    end
     if not known[p.r.spell] and not taught[p.r.spell] then
       taught[p.r.spell] = true
       step.learn = { skill = p.r.learn, cost = learnCost(p.r), pattern = not p.r.trainer or nil }
@@ -373,7 +465,7 @@ function GW.LevelPlan(o)
   local mine = {}
   for item, n in pairs(average) do
     mine[item] = (owned[item] or 0) >= exact[item] - 1e-9
-    local safe = math.max(n, math.ceil(n + SAFE_Z * math.sqrt(spread[item]) - 1e-9))
+    local safe = math.max(n, math.ceil(n + z * math.sqrt(spread[item]) - 1e-9))
     plan.materials[item] = mine[item] and math.min(safe, owned[item]) or safe
     -- A missing price matters only for what you'll have to buy.
     if not price(item) and plan.materials[item] > (owned[item] or 0) then plan.unknownPrices[item] = true end
@@ -390,18 +482,24 @@ function GW.LevelPlan(o)
 end
 
 --- What to buy for the rest of a plan, given what the player has: per material the count needed,
---- had, to buy, its unit price and the cost; plus the gold total (materials + training).
+--- had, to buy, its unit price and the cost; plus the gold total (materials + training + patterns,
+--- less what vendors pay for what the plan makes).
 ---@param plan GoldwrightLevelPlan
 ---@param have fun(item: number): number count in bags (and bank)
 ---@param price fun(item: number): number|nil copper per unit
----@return table list { {item, need, have, buy, unit, cost}, ... } most expensive first
+---@param listed? fun(item: number): number|nil units listed at the auction house (nil = unknown or vendor goods)
+---@return table list { {item, need, have, buy, unit, cost, listed}, ... } most expensive first; listed only
+---  when there is more to buy than that
 ---@return number total copper (known prices only)
-function GW.LevelPlanShopping(plan, have, price)
-  local list, total = {}, plan.training + (plan.patternCost or 0)
+function GW.LevelPlanShopping(plan, have, price, listed)
+  local list, total = {}, plan.training + (plan.patternCost or 0) - (plan.vendorBack or 0)
   for item, need in pairs(plan.materials) do
     local got = math.min(need, have(item) or 0)
     local unit = price(item)
     local row = { item = item, need = need, have = got, buy = need - got, unit = unit }
+    -- More to buy than the auction house has listed (#68).
+    local n = listed and row.buy > 0 and listed(item)
+    if n and row.buy > n then row.listed = n end
     row.cost = unit and row.buy * unit or nil
     if row.cost then total = total + row.cost end
     list[#list + 1] = row
@@ -461,11 +559,24 @@ function GW.ProfessionSkill(line)
   return nil, nil, nil
 end
 
+--- Units of a material listed at the house its price comes from (GW.MaterialPrice; #68). nil when
+--- a vendor sells it or there is no price.
+---@param item number
+---@param side? string house the Crafting panel prices at (default GW.CraftSide())
+---@return number|nil units
+function GW.LevelListed(item, side)
+  local _, from = GW.MaterialPrice(item, side or GW.CraftSide())
+  if not from or from == "vendor" then return nil end
+  local d = GW.ItemData(item)
+  return d and d[from] and d[from].units or nil
+end
+
 --- The plan for the open profession window, from today's prices at the house the Crafting panel
 --- prices at. nil when no profession window is open, the profession isn't in the table, or no
 --- source gives the skill (then the second result says "skill unknown").
 --- Calls only read-only client getters (C_TradeSkillUI.GetAllRecipeIDs, GetRecipeInfo;
---- GW.ProfessionSkill's; IsPlayerSpell; UnitLevel; UnitFactionGroup; C_Item.GetItemCount).
+--- GW.ProfessionSkill's; IsPlayerSpell; UnitLevel; UnitFactionGroup; C_Item.GetItemCount, GetItemInfo).
+--- The Settings › Level up choices apply: route (#66), vendor value (#67), bad luck.
 ---@param target number|nil the skill to plan up to (default 300, #31)
 ---@return GoldwrightLevelPlan|nil plan with .skillSource = where the skill came from
 ---@return string|nil why "no window" or "skill unknown" when there's no plan
@@ -510,6 +621,10 @@ function GW.LevelPlanNow(target)
     return GetItemCount and GetItemCount(item, true) or 0
   end
   local plan = GW.LevelPlan({
+    route = GW.Opt("levelRoute"),
+    vendor = GW.Opt("levelVendor") and GW.VendorPrice or nil,
+    listed = function(item) return GW.LevelListed(item, side) end,
+    badLuck = GW.Opt("levelBadLuck") ~= false,
     have = have,
     patternPrice = patternPrice,
     skillLine = line,

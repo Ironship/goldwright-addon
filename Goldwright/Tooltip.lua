@@ -438,6 +438,17 @@ local function tradeableLines(tt, m, h, expanded, n)
         end
       end
     end
+    -- what you bought of it (Ledger.lua, #63): how many, your last price for one and where
+    local bought = O("ttBought") and GW.LedgerBoughtInfo and GW.LedgerBoughtInfo(name)
+    if bought then
+      local where = bought.lastHouse and GW.HOUSE_NAMES[bought.lastHouse]
+      local label = "  "
+        .. (
+          where and string.format(L["You bought %s, last at %s"], GW.Number(bought.bought), where)
+          or string.format(L["You bought %s, last at"], GW.Number(bought.bought))
+        )
+      tt:AddDoubleLine(label, money(bought.lastUnit), GW.GOLD[1], GW.GOLD[2], GW.GOLD[3], 1, 1, 1)
+    end
     -- units listed at each house, one line
     local listedAt = {}
     for _, side in ipairs(SIDES) do

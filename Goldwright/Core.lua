@@ -79,6 +79,7 @@ GW.DEFAULTS = {
   ttVendor = true,
   ttNoData = false, -- "No auction data yet" line for items we know nothing about
   ttSales = true, -- "You sold 34 · last 4s 90c each" (expanded view, Ledger.lua)
+  ttBought = true, -- "You bought 40, last at Blackwater  5s 10c" (expanded view, Ledger.lua, #63)
   -- a stack in your bags (#44): "stack" prices all of it (expand key adds one item), "one" prices
   -- one item (expand key adds the stack), "both" shows Min price for one and for the stack
   ttStack = "stack",
@@ -102,6 +103,10 @@ GW.DEFAULTS = {
   duration = 3, -- 1 = 2 h, 2 = 8 h, 3 = 24 h
   autoShow = true, -- open Goldwright with the auction house
   craftAutoShow = true, -- open the Crafting panel with a profession window (off: /gw craft opens it)
+  -- Level up planner (Settings › Level up; used the next time you plan)
+  levelRoute = "balanced", -- "cheapest", "balanced" or "fastest" (#66)
+  levelVendor = true, -- take what vendors pay for what you make off the cost (#67)
+  levelBadLuck = true, -- counts enough 49 times in 50; off: the average
   elvSkin = true, -- with ElvUI running, Goldwright's windows take its look (UI.Skin)
   look = "blizzard", -- Goldwright's own look: "blizzard" (flat, like the game's windows) or "dark" (Skin.lua)
   -- bait detection (live listings in game; the data pack uses the server's fixed rule)

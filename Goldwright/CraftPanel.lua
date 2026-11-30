@@ -339,24 +339,22 @@ local function renderDetail()
   d.note:SetText(hintNote(p))
 end
 
+--- The tab the window shows: "recipes" (default) or "level" (Level up, LevelView.lua).
+---@return string
+local function currentTab() return GoldwrightDB and GoldwrightDB.craftTab == "level" and "level" or "recipes" end
+
 --- The data status line under the panel.
 local function renderStatus()
   local pack = GW.Pack and GW.Pack()
   if pack then
-    panel.status:SetText(
-      string.format(
-        L["Market values from Goldwright Data, snapshot %s. Deposits not included."],
-        GW.Age(pack.snapshotAt)
-      )
-    )
+    -- Deposits matter to the recipes' profit, not to levelling (#69).
+    local text = currentTab() == "level" and L["Market values from Goldwright Data, snapshot %s."]
+      or L["Market values from Goldwright Data, snapshot %s. Deposits not included."]
+    panel.status:SetText(string.format(text, GW.Age(pack.snapshotAt)))
   else
     panel.status:SetText(L["No data pack: install Goldwright Data for prices."])
   end
 end
-
---- The tab the window shows: "recipes" (default) or "level" (Level up, LevelView.lua).
----@return string
-local function currentTab() return GoldwrightDB and GoldwrightDB.craftTab == "level" and "level" or "recipes" end
 
 --- Redraws everything.
 local function render()
@@ -388,6 +386,7 @@ local function showTab(key)
       GW.LevelView.Hide()
     end
   end
+  renderStatus()
   -- The list isn't drawn while Level up shows (render), so a profession switched meanwhile would
   -- leave the old profession's rows on screen: draw it from what was read last (#50).
   if not level then render() end

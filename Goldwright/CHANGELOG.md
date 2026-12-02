@@ -1,17 +1,23 @@
 # Goldwright changelog
 
-## 0.7.12
+## 0.7.13
 
 ### New
-- Redesigned the Level up tab: a summary of your plan on top, the route on the left and the shopping list with its costs on the right. ([#69](https://github.com/goldwrightapp/goldwright-addon/issues/69))
-- Click a Level up step to see its materials, cost per craft and odds. ([#69](https://github.com/goldwrightapp/goldwright-addon/issues/69))
-- Added a Level up section to Settings with a Cheapest, Balanced or Fastest route. ([#66](https://github.com/goldwrightapp/goldwright-addon/issues/66))
-- Level up plans now count what vendors pay for what you craft, with a setting. ([#67](https://github.com/goldwrightapp/goldwright-addon/issues/67))
-- Level up plans now check how many of each material the auction house has listed. ([#68](https://github.com/goldwrightapp/goldwright-addon/issues/68))
-- Added a setting to plan average counts instead of being ready for bad luck. ([#69](https://github.com/goldwrightapp/goldwright-addon/issues/69))
-- Added item icons and tooltips to shopping lists. ([#62](https://github.com/goldwrightapp/goldwright-addon/issues/62))
-- Added item suggestions as you type in a shopping list's Item box. ([#64](https://github.com/goldwrightapp/goldwright-addon/issues/64))
-- The expanded tooltip shows your last purchase and its auction house, with a setting. ([#63](https://github.com/goldwrightapp/goldwright-addon/issues/63))
+- Single-item searches now update Goldwright's prices, tooltips, bag values and shopping lists. ([#70](https://github.com/goldwrightapp/goldwright-addon/issues/70))
+- Added the disenchant value of crafted gear to the Crafting panel. ([#73](https://github.com/goldwrightapp/goldwright-addon/issues/73))
+
+- The Sales window shows this character's sales or all your characters' in the same region, realm type and faction. ([#79](https://github.com/goldwrightapp/goldwright-addon/issues/79))
+- The mailbox line shows the deposits that come back with your sales. ([#81](https://github.com/goldwrightapp/goldwright-addon/issues/81))
+
+### Improved
+- Crafting shows a profit only where the crafted item sells, at its normal price. ([#72](https://github.com/goldwrightapp/goldwright-addon/issues/72))
+- Full scans on big auction houses wait as long as the server needs. ([#71](https://github.com/goldwrightapp/goldwright-addon/issues/71))
+- On a controller, Down from the Scan tab goes to Start Full Scan. ([#74](https://github.com/goldwrightapp/goldwright-addon/issues/74))
 
 ### Bug Fixes
-- Fixed Level up plans asking for far too many materials when you own a few of them. ([#65](https://github.com/goldwrightapp/goldwright-addon/issues/65))
+- Fixed a second full scan cancelling one still in progress. ([#71](https://github.com/goldwrightapp/goldwright-addon/issues/71))
+- Fixed a full scan the auction house rejects starting the 15-minute wait. ([#75](https://github.com/goldwrightapp/goldwright-addon/issues/75))
+- Fixed sales counted twice when you take sale mail one at a time. ([#76](https://github.com/goldwrightapp/goldwright-addon/issues/76))
+
+### Good to know
+- Log in once on each character that has sales: its older sales then appear under All characters.

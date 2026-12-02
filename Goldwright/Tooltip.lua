@@ -462,7 +462,9 @@ local function tradeableLines(tt, m, h, expanded, n)
     end
     -- where the prices come from, and how old they are
     if here and here.at and here.at > 0 then
-      local fmt = here.source == "scan" and L["From your scan %s"] or L["From Goldwright Data %s"]
+      local fmt = here.source == "scan" and L["From your scan %s"]
+        or here.source == "search" and L["From your search %s"]
+        or L["From Goldwright Data %s"]
       addLine(tt, "  " .. string.format(fmt, GW.Age(here.at)))
     end
   end

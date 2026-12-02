@@ -417,12 +417,50 @@ function Gamepad.Steppable(frame, spec)
   return frame
 end
 
---- Gives the charts made in combat their left / right, and the lists their up / down (#57), from
---- Update, out of combat.
+---------------------------------------------------------------------------
+-- A fixed next stop
+---------------------------------------------------------------------------
+-- The game moves the cursor to the nearest button roughly in the pressed direction, which misses a
+-- tab's main button when it isn't under the tab (#74: Start full scan sits left of the Scan tab).
+-- Gamepad.Jump names where one direction goes from one button; when the target can't take the
+-- cursor (hidden or greyed out) the game moves as usual.
+
+local waitingJumps = {} -- { from, dir = "UP" / "DOWN" / "LEFT" / "RIGHT", to: fun(): table|nil }
+
+--- Sets one jump's override. Returns whether the game took it.
+local function applyJump(j)
+  local dirs = SMART_NAV_INPUT_DIRECTION
+  if not (dirs and SmartNavigation_AddJumpNavigationOverride) then return true end
+  if restricted() then return false end
+  return (
+    pcall(SmartNavigation_AddJumpNavigationOverride, j.from, dirs[j.dir], function()
+      local fine, to = pcall(j.to)
+      if fine and to and to:IsVisible() and (not to.IsEnabled or to:IsEnabled()) then return to end
+    end)
+  )
+end
+
+--- With the controller, `dir` from the button `from` goes to the button `to()` returns, while that
+--- one is shown and enabled (else the game moves as usual). Set out of combat, now or on the next
+--- Update.
+---@param from table
+---@param dir "UP"|"DOWN"|"LEFT"|"RIGHT"
+---@param to fun(): table|nil
+function Gamepad.Jump(from, dir, to)
+  if not Gamepad.Available() then return end
+  local j = { from = from, dir = dir, to = to }
+  if not applyJump(j) then waitingJumps[#waitingJumps + 1] = j end
+end
+
+--- Gives the charts made in combat their left / right, the lists their up / down (#57) and the
+--- jumps their override (#74), from Update, out of combat.
 function Gamepad.ApplyWaitingSteppable()
   for i = #waitingSteppable, 1, -1 do
     local w = waitingSteppable[i]
     if applySteppable(w.frame, w.spec) then table.remove(waitingSteppable, i) end
+  end
+  for i = #waitingJumps, 1, -1 do
+    if applyJump(waitingJumps[i]) then table.remove(waitingJumps, i) end
   end
   for _, rec in ipairs(lists) do
     if not rec.applied then rec.applied = applyList(rec) end

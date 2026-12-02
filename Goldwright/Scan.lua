@@ -23,10 +23,18 @@ local L = GW.L
 local BUDGET_MS = 8 -- half a frame at 60 fps
 local ROWS_PER_CHECK = 50 -- listings read between looks at the clock
 local ITEMS_PER_CHECK = 10 -- items priced between looks (an item with many prices takes longer)
--- No data after this many seconds: the server ignored the request. Every answer measured so far came
--- within about 40 s (14 scans to 2026-11-24, Blackwater in ~3 s); an answer after it is still read
--- (#51), and each scan's answer time is kept and shown in /gw bug to learn more.
-local TIMEOUT = 60
+-- No data after this many seconds: the server ignored the request. Answers take longer the bigger the
+-- house, faster than its size grows: ~20 s at 200,000 rows, 44 s at 326,000 (US, 2026-11); EU houses
+-- have up to ~60% more listings, so likely 80-100 s or more. At 60 s a player saw "didn't send data",
+-- scanned again, and the second request lost the first one's answer every time (#71). Small houses
+-- answer in seconds, so a long wait costs them nothing. An answer after it is still read (#51), and
+-- each scan's answer time is kept and shown in /gw bug.
+local TIMEOUT = 180
+-- "Internal auction error" this soon after Goldwright's scan request, with no other request in
+-- between, is the server rejecting the scan: no listings follow, so waiting is pointless (#75; a
+-- player's report had the error 2.2 s after the request). The same error also follows a failed
+-- purchase, hence "no other request in between".
+local REJECT_WINDOW = 10
 local KEEP_HISTORY = 10 -- recent scans kept and listed on the Scan tab (as many as fit above its note)
 GW.SCAN_COOLDOWN = 15 * 60
 
@@ -167,37 +175,22 @@ function GW.LastScanText(side)
 end
 
 --- How long the server took to answer the recent scans, newest first, for the bug report:
---- "Alliance 18.2 s, Blackwater 3.1 s".
----@return string|nil text nil when no recent scan has an answer time
+--- "Alliance 18.2 s, Horde rejected, Blackwater 3.1 s" (rejected: the server refused it, #75).
+---@return string|nil text nil when no recent scan has an answer time or was rejected
 function GW.ScanAnswerTimes()
   local parts = {}
   for _, x in ipairs((GoldwrightScans and GoldwrightScans.history) or {}) do
-    if x.wait then
-      local house = tostring(x.house or ""):match("([^·]+)$") or "?"
-      parts[#parts + 1] = string.format("%s %.1f s", house:gsub("^%s+", ""), x.wait)
+    local house = (tostring(x.house or ""):match("([^·]+)$") or "?"):gsub("^%s+", "")
+    if x.rejected then
+      parts[#parts + 1] = house .. " rejected"
+    elseif x.wait then
+      parts[#parts + 1] = string.format("%s %.1f s", house, x.wait)
     end
   end
   return #parts > 0 and table.concat(parts, ", ") or nil
 end
 
 local n = GW.Number
-
-local DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
-
---- Writes a number in base 36 (rounded) to keep the saved scan small.
----@param x number? value
----@return string digits "" for nil, zero or negative values
-local function b36(x)
-  if not x or x <= 0 then return "" end
-  x = math.floor(x + 0.5)
-  local s = ""
-  while x > 0 do
-    local d = x % 36
-    s = DIGITS:sub(d + 1, d + 1) .. s
-    x = math.floor(x / 36)
-  end
-  return s
-end
 
 ---------------------------------------------------------------------------
 -- the scan
@@ -214,8 +207,26 @@ local function sliceUsed(started)
   return used >= BUDGET_MS or used < 0
 end
 
+--- Adds a scan to the recent scans (newest first), keeping KEEP_HISTORY.
+---@param entry table { at, total?, secs, house, by?, wait?, rejected? }
+local function addHistory(entry)
+  local d = db()
+  table.insert(d.history, 1, entry)
+  while #d.history > KEEP_HISTORY do
+    table.remove(d.history)
+  end
+end
+
+--- "EU · PvP · Horde": the house a scan was for, as recent scans name it.
+---@param side string "A", "H" or "N"
+---@return string
+local function houseName(side)
+  local h = GW.House()
+  return string.format("%s · %s · %s", h.region, h.ruleset, GW.HOUSE_NAMES[side])
+end
+
 --- Ends the running scan, records the outcome in GW.lastScan and redraws the tab.
----@param outcome string "saved", "empty", "timeout", "closed" or "error"
+---@param outcome string "saved", "empty", "timeout", "closed", "rejected" or "error"
 ---@param detail any extra information (the error message for "error")
 local function finish(outcome, detail)
   local r = run
@@ -238,6 +249,15 @@ local function finish(outcome, detail)
     secs = GetTime() - r.started,
     side = r.side,
   }
+  if outcome == "rejected" then
+    -- listed with the scans, so the player and the bug report see how often it happens (#75)
+    addHistory({
+      at = GetServerTime(),
+      secs = math.floor(GetTime() - r.started + 0.5),
+      house = houseName(r.side),
+      rejected = true,
+    })
+  end
   GW.Log(
     "scan %s: %s rows, data after %s s, %s",
     outcome,
@@ -272,14 +292,8 @@ priceStep = guarded(function()
       list[#list + 1] = { price = price, qty = qty }
     end
     local s = GW.MarketStats(list, GW.RecentPrice(id, r.side))
-    if s then
-      -- stored as "mv,minReal,units,baitPrice,baitUnits" in base 36, trailing empty fields dropped
-      r.out[id] = (
-        table
-          .concat({ b36(s.mv), b36(s.minReal), b36(s.units), b36(s.baitPrice), b36(s.baitUnits) }, ",")
-          :gsub(",+$", "")
-      )
-    end
+    -- stored as "mv,minReal,units,baitPrice,baitUnits" in base 36 (searches store the same, #70)
+    if s then r.out[id] = GW.PackStats(s) end
     r.ki = r.ki + 1
     if r.ki % ITEMS_PER_CHECK == 0 and sliceUsed(started) then break end
   end
@@ -292,18 +306,15 @@ priceStep = guarded(function()
   local d = db()
   local h = GW.House()
   d.houses[h.packKey .. ":" .. r.side] = { at = r.dataAt, total = r.total, items = r.out, suffixes = r.suffixes }
-  table.insert(d.history, 1, {
+  addHistory({
     at = r.dataAt,
     total = r.total,
     secs = math.floor(GetTime() - r.started + 0.5),
-    house = string.format("%s · %s · %s", h.region, h.ruleset, GW.HOUSE_NAMES[r.side]),
+    house = houseName(r.side),
     by = r.by,
     -- seconds from the request until the server answered (for /gw bug)
     wait = not r.unknownStart and r.dataAfter and math.floor(r.dataAfter * 10 + 0.5) / 10 or nil,
   })
-  while #d.history > KEEP_HISTORY do
-    table.remove(d.history)
-  end
   r.agg = nil
   GW.ResetCache()
   finish("saved")
@@ -331,29 +342,7 @@ local function mayHaveSuffix(r, itemID)
   return g
 end
 
---- The suffix key of a listing's item link, as the data pack keys suffixes ("id:bonus", bonus ids
---- sorted), or nil when the link carries no bonus id (goldwright-addon #9).
----@param link string|nil
----@param itemID number
----@return string|nil key
-local function suffixKey(link, itemID)
-  local body = type(link) == "string" and link:match("item:([%-%d:]+)")
-  if not body then return nil end
-  local f, n = {}, 0
-  for x in (body .. ":"):gmatch("([^:]*):") do
-    n = n + 1
-    f[n] = tonumber(x) or 0
-  end
-  if f[1] ~= itemID then return nil end
-  local bonus = {}
-  for b = 1, f[13] or 0 do
-    local v = f[13 + b]
-    if v and v > 0 then bonus[#bonus + 1] = v end
-  end
-  if #bonus == 0 then return nil end
-  table.sort(bonus)
-  return itemID .. ":" .. table.concat(bonus, ":")
-end
+local suffixKey = GW.SuffixKey -- "id:bonus" from a listing's link (Core.lua, #9)
 
 --- Reading phase: adds up quantity per item and unit price for BUDGET_MS a frame, then starts the
 --- pricing phase. Gear listings are also added up per suffix ("id:bonus"), read from each
@@ -538,13 +527,31 @@ function GW.OnFullScanRequest(who)
   end)
 end
 
+--- AUCTION_HOUSE_SHOW_ERROR: ends Goldwright's waiting scan when the error is the server rejecting
+--- it (#75): "Internal auction error" within REJECT_WINDOW of the request, and the request is still
+--- the last one anyone sent. Its listings are still read if they come after all (#51).
+---@param code any the error code
+local function onAuctionError(code)
+  local r = run
+  if not (r and r.phase == "waiting" and not r.by) then return end
+  if GetTime() - r.started > REJECT_WINDOW then return end
+  if not (GW.AuctionErrorName and GW.AuctionErrorName(code) == "DatabaseError") then return end
+  local trail = GW.RequestTrail and GW.RequestTrail() or {}
+  local newest = trail[#trail]
+  if not (newest and newest.fn == "ReplicateItems" and newest.by == "Goldwright") then return end
+  finish("rejected")
+end
+
 local events = CreateFrame("Frame")
 pcall(events.RegisterEvent, events, "REPLICATE_ITEM_LIST_UPDATE")
+pcall(events.RegisterEvent, events, "AUCTION_HOUSE_SHOW_ERROR")
 events:RegisterEvent("AUCTION_HOUSE_CLOSED")
 pcall(events.RegisterEvent, events, "AUCTION_HOUSE_SHOW")
-events:SetScript("OnEvent", function(_, event)
+events:SetScript("OnEvent", function(_, event, a1)
   if event == "REPLICATE_ITEM_LIST_UPDATE" then
     guarded(onData)()
+  elseif event == "AUCTION_HOUSE_SHOW_ERROR" then
+    onAuctionError(a1)
   elseif event == "AUCTION_HOUSE_SHOW" then
     atAuctioneer = true
   elseif event == "AUCTION_HOUSE_CLOSED" then
@@ -562,18 +569,42 @@ end)
 ---@return string detail
 ---@return number progress 0..1 for the progress bar
 ---@return number[] color title colour {r, g, b}
+--- How long the server took to answer the last scan of this house that has an answer time, in
+--- seconds (#71), or nil.
+---@param side string "A", "H" or "N"
+---@return number|nil
+local function lastWaitHere(side)
+  local h = GW.House()
+  local house = string.format("%s · %s · %s", h.region, h.ruleset, GW.HOUSE_NAMES[side])
+  for _, x in ipairs((GoldwrightScans and GoldwrightScans.history) or {}) do
+    if x.house == house and x.wait then return x.wait end
+  end
+  return nil
+end
+
 local function statusText()
   local h = GW.House()
   if run then
     if run.phase == "waiting" then
-      return run.by and string.format(L["%s asked for a full scan. Waiting for the server…"], run.by)
-        or L["Waiting for the server…"],
-        string.format(
-          run.early
-              and L["%d s · usually 30–60 s · keep the auction house open · requested before the 15 minutes were up, so the server may ignore it"]
-            or L["%d s · usually 30–60 s · keep the auction house open"],
+      -- how long it may take: this house's last answer when known, else that big houses take minutes
+      local last = lastWaitHere(run.side)
+      local parts = {
+        last and string.format(
+          L["%d s · the last scan here took %d s"],
+          math.floor(GetTime() - run.started),
+          math.ceil(last)
+        ) or string.format(
+          L["%d s · big auction houses can take up to 3 minutes"],
           math.floor(GetTime() - run.started)
         ),
+        L["keep the auction house open"],
+      }
+      if run.early then
+        parts[#parts + 1] = L["requested before the 15 minutes were up, so the server may ignore it"]
+      end
+      return run.by and string.format(L["%s asked for a full scan. Waiting for the server…"], run.by)
+        or L["Waiting for the server…"],
+        table.concat(parts, " · "),
         0,
         GREY
     elseif run.phase == "reading" then
@@ -614,6 +645,11 @@ local function statusText()
           L["Full scans are limited to one every 15 minutes per account. Try again at %s."],
           date("%H:%M", next)
         ) or L["Full scans are limited to one every 15 minutes per account. Try again in a few minutes."],
+        0,
+        GW.SIGNAL_ORANGE
+    elseif last.outcome == "rejected" then
+      return L["The auction house rejected the scan"],
+        L["It answered with an internal error and sent no listings. This doesn't count toward the 15 minutes: try again in a minute."],
         0,
         GW.SIGNAL_ORANGE
     elseif last.outcome == "closed" then
@@ -662,13 +698,15 @@ render = function()
     local x = hist[i]
     line:SetText(
       x
-          and string.format(
-            L["%s  ·  %s listings  ·  %d s  ·  %s"],
-            date("%H:%M", x.at),
-            n(x.total),
-            x.secs or 0,
-            x.house or ""
-          ) .. (x.by and ("  ·  " .. string.format(L["by %s"], x.by)) or "")
+          and x.rejected
+          and string.format(L["%s  ·  rejected by the auction house  ·  %s"], date("%H:%M", x.at), x.house or "")
+        or x and string.format(
+          L["%s  ·  %s listings  ·  %d s  ·  %s"],
+          date("%H:%M", x.at),
+          n(x.total),
+          x.secs or 0,
+          x.house or ""
+        ) .. (x.by and ("  ·  " .. string.format(L["by %s"], x.by)) or "")
         or ""
     )
   end
@@ -736,6 +774,17 @@ local function build(parent)
     GameTooltip:Show()
   end)
   view.anyway:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+  -- Controller (#74): Start full scan isn't under the Scan tab, so the D-pad's down from the tab
+  -- went nowhere. Down from the tab goes to it, up from it back to the tab.
+  local tab
+  for _, b in ipairs(GW.panel and GW.panel.tabButtons or {}) do
+    if b.key == "scan" then tab = b end
+  end
+  if tab and GW.Gamepad and GW.Gamepad.Jump then
+    GW.Gamepad.Jump(tab, "DOWN", function() return view.start end)
+    GW.Gamepad.Jump(view.start, "UP", function() return tab end)
+  end
 
   view.histHeader = fs(view, "GameFontNormal", "LEFT")
   view.histHeader:SetPoint("TOPLEFT", 40, -210)

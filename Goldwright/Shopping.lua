@@ -23,7 +23,7 @@ local GREY, WHITE = UI.GREY, UI.WHITE
 ---@field itemID? number item id (nil until a name-only entry is found by a browse search)
 ---@field variant? string a gear variant's bonus ids ("12727", GW.LinkVariant): that variant only (#60)
 ---@field max? number most to pay per item, in copper
----@field maxPct? number most to pay per item, as a % of market value (instead of `max`)
+---@field maxPct? number most to pay per item, as a % of the normal price (instead of `max`)
 ---@field want? number how many to buy
 
 --- A saved shopping list.
@@ -49,10 +49,10 @@ local GREY, WHITE = UI.GREY, UI.WHITE
 ---@field variants? number how many browse results matched (gear with several versions)
 ---@field at? number GetTime() when the result arrived
 
---- Parses a price the player typed: "1g 2s 3c", "75c", "1s50c", "150" (copper) or "80%" (of market).
+--- Parses a price the player typed: "1g 2s 3c", "75c", "1s50c", "150" (copper) or "80%" (of the normal price).
 ---@param text? string
 ---@return number|nil copper price in copper, or nil
----@return number|nil pct percentage of market, or nil
+---@return number|nil pct percentage of the normal price, or nil
 function GW.ParseMoney(text)
   text = strtrim(text or ""):lower()
   if text == "" then return nil, nil end
@@ -155,7 +155,9 @@ function GW.MakeEntry(itemText, maxText, wantText)
   local e = { name = name or string.format(L["item %d"], id), itemID = id, variant = variant }
   if strtrim(maxText or "") ~= "" then
     e.max, e.maxPct = GW.ParseMoney(maxText)
-    if not e.max and not e.maxPct then return nil, L["Max price: e.g. 75c, 1s 50c, 2g or 80% (of market)."] end
+    if not e.max and not e.maxPct then
+      return nil, L["Max price: e.g. 75c, 1s 50c, 2g or 80% (of the normal price)."]
+    end
   end
   if strtrim(wantText or "") ~= "" then
     e.want = tonumber(wantText)
@@ -334,44 +336,48 @@ function GW.BuyPlan(listings, max, want)
   return plan
 end
 
---- Market value of an item at the auction house you are shopping at (Blackwater in neutral towns,
---- else your faction's; scan or data pack), falling back to the 7-day and then the 30-day normal price.
+--- The normal price of an item at the auction house you are shopping at (Blackwater in neutral
+--- towns, else your faction's): the 7-day average, else the 30-day, the same "Normal" the Buy and
+--- Sell tabs show. A "%" max and the "under / over normal" note measure against it, so neither moves
+--- with the listings they judge: the newest price (data, scan or search, #70) is what's found, and
+--- this stays put. Only an item without history falls back to its market value from Goldwright Data
+--- or a full scan, never from a search: that would measure a search against itself.
 ---@param id? number|string item id, or "id:bonus" for a gear variant
 ---@return number|nil copper
-local function market(id)
+local function normal(id)
   local d = id and GW.ItemData(id)
   local side = GW.AuctionSide and GW.AuctionSide() or GW.House().side
   local s = d and d[side]
-  return s and (s.mv or s.avg7 or s.avg30) or nil
+  return s and (s.avg7 or s.avg30 or (s.source ~= "search" and s.mv)) or nil
 end
 
---- An entry's max price in copper: the fixed max, or maxPct of the current market value.
+--- An entry's max price in copper: the fixed max, or maxPct of the normal price.
 ---@param e GoldwrightShoppingEntry
----@return number|nil copper nil when there is no max, or no market value for a % max
+---@return number|nil copper nil when there is no max, or no normal price for a % max
 function GW.EntryMax(e)
   if e.max then return e.max end
   if e.maxPct then
-    local m = market(GW.EntryKey(e))
+    local m = normal(GW.EntryKey(e))
     return m and math.floor(m * e.maxPct / 100) or nil
   end
   return nil
 end
 
---- "20% under market" / "at market" (within 3%) / "35% over market", with a colour: blue or orange
+--- "20% under normal" / "at normal" (within 3%) / "35% over normal", with a colour: blue or orange
 --- once the difference reaches the signalPct setting, grey otherwise.
 ---@param price? number unit price in copper
 ---@param id? number|string item id, or "id:bonus" for a gear variant
----@return string|nil text nil without a market value or price
+---@return string|nil text nil without a normal price or price
 ---@return number[]? color {r, g, b}
-function GW.MarketText(price, id)
-  local m = market(id)
+function GW.NormalText(price, id)
+  local m = normal(id)
   if not (m and m > 0 and price) then return nil end
   local pct = math.floor((price / m - 1) * 100 + 0.5)
-  if math.abs(pct) < 3 then return L["at market"], GREY end
+  if math.abs(pct) < 3 then return L["at normal"], GREY end
   if pct < 0 then
-    return string.format(L["%d%% under market"], -pct), pct <= -GW.Opt("signalPct") and GW.SIGNAL_BLUE or GREY
+    return string.format(L["%d%% under normal"], -pct), pct <= -GW.Opt("signalPct") and GW.SIGNAL_BLUE or GREY
   end
-  return string.format(L["%d%% over market"], pct), pct >= GW.Opt("signalPct") and GW.SIGNAL_ORANGE or GREY
+  return string.format(L["%d%% over normal"], pct), pct >= GW.Opt("signalPct") and GW.SIGNAL_ORANGE or GREY
 end
 
 ---------------------------------------------------------------------------
@@ -984,7 +990,8 @@ local n = GW.Number
 local function dataText(e)
   local s = GW.EntryData(e)
   if not (s and s.min) then return nil end
-  local label = string.format(s.source == "scan" and L["Your scan %s"] or L["Data %s"], GW.Age(s.at))
+  local fmt = s.source == "scan" and L["Your scan %s"] or s.source == "search" and L["Your search %s"] or L["Data %s"]
+  local label = string.format(fmt, GW.Age(s.at))
   local max = GW.EntryMax(e)
   if max and s.min <= max then
     return string.format(L["%s: %s, under your max · %s listed"], label, GW.Money(s.min), n(s.units)), GW.SIGNAL_BLUE
@@ -1029,7 +1036,7 @@ local function foundText(e)
     text = string.format(L["%s listed from %s"], n(p.listed), GW.Money(p.cheapest))
       .. (r.variants and r.variants > 1 and (" " .. GW.Plural(r.variants, "(%d version)", "(%d versions)")) or "")
   end
-  local mt, color = GW.MarketText(p.avg or p.cheapest, GW.EntryKey(e))
+  local mt, color = GW.NormalText(p.avg or p.cheapest, GW.EntryKey(e))
   return text .. (mt and ("  ·  " .. mt) or ""), color or WHITE
 end
 

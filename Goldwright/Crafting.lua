@@ -55,12 +55,16 @@ local CURRENCY_NAMES = { [3402] = L["Merchant's Favor"] }
 ---@field missing number materials without price data
 ---@field avgQty number average items one craft makes
 ---@field side string the house the recipe is priced at (GW.CraftSide())
----@field outputUnit number|nil market value of one output item at that house
+---@field outputUnit number|nil what one output item usually sells for at that house: its 7-day normal
+--- price, else its 30-day, else today's market value when it has no history yet (#72)
+---@field outputIsNormal boolean|nil outputUnit is the normal price (false: today's, no history)
+---@field outputNow number|nil today's market value of one output item there
 ---@field outputSide string|nil that house (nil = no price data there)
 ---@field value number|nil outputUnit * avgQty (nil = no price data)
 ---@field cut number|nil the auction house cut on value at outputSide
 ---@field net number|nil value - cut
----@field profit number|nil net - cost (nil when anything is unknown)
+---@field profit number|nil net - cost (nil when anything is unknown, or the output doesn't sell there)
+---@field noSales boolean|nil Goldwright Data has no sales of the output at this house: no profit (#72)
 ---@field soldPerDay number|nil estimated sales per day of the output at outputSide
 ---@field rateText string|nil sales per day of the output there (GW.SellRateText: proven, else estimate)
 ---@field noOutput boolean|nil the recipe makes no item to sell
@@ -257,8 +261,11 @@ function GW.CraftHint(itemID, side)
 end
 
 --- CRAFT-2 / CRAFT-3: prices a recipe at one house. Materials cost their market value there
---- (GW.MaterialPrice); the output is worth its market value there times the average number one craft
---- makes, less that house's cut (GW.CUT). `hint` points at the other house when it really pays more.
+--- (GW.MaterialPrice): you buy them now. The output is worth its normal price there (what it usually
+--- sells for: you craft now and sell over the next days, #72) times the average number one craft
+--- makes, less that house's cut (GW.CUT); today's price only when it has no history yet, so one
+--- seller asking 20 times the usual can't make a recipe look profitable. `hint` points at the other
+--- house when it really pays more.
 --- Currencies are listed apart and not converted to gold.
 ---@param recipe GoldwrightRecipe
 ---@param side string|nil the house to price at (default GW.CraftSide())
@@ -285,7 +292,10 @@ function GW.PriceRecipe(recipe, side)
   p.hint = GW.CraftHint(recipe.outputItemID, side)
   local d = GW.ItemData(recipe.outputItemID)
   local data = d and d[side]
-  local unit = data and num(data.mv)
+  local now = data and num(data.mv)
+  local normal = data and (num(data.avg7) or num(data.avg30))
+  local unit = normal or now
+  p.outputNow, p.outputIsNormal = now, normal ~= nil
   p.soldPerDay = data and data.soldPerDay
   p.rateText = GW.SellRateText(data)
   if not unit then return p end
@@ -293,6 +303,13 @@ function GW.PriceRecipe(recipe, side)
   p.value = unit * p.avgQty
   p.cut = p.value * (GW.CUT[side] or 0.05)
   p.net = p.value - p.cut
+  -- A profit only where the item sells (#72): a listing nobody buys isn't a price anyone gets (five
+  -- Linen Cloaks asked at 9g 99s at Blackwater made "+8g 49s" for a recipe worth copper). Goldwright
+  -- Data says what sells; without it (scans only) nothing is known about sales, so nothing changes.
+  if GW.Pack() and not GW.SellRate(data) then
+    p.noSales = true
+    return p
+  end
   if p.cost then p.profit = p.net - p.cost end
   return p
 end

@@ -1,7 +1,8 @@
 --- The Sales window (B1): your sales record from Ledger.lua. It doesn't need the auction house, so it
 --- is a window of its own, opened from the launcher, /gw sales, the Goldwright panel's Sales button
 --- and a button beside the mailbox (setting "mailButton"), where new sales come in. Shows totals for
---- 7 / 30 / 90 days, best sellers, items that keep coming back unsold, and the latest events.
+--- 7 / 30 / 90 days, best sellers, items that keep coming back unsold, and the latest events, of this
+--- character or of all characters (the top bar, #79).
 local _, GW = ...
 local L = GW.L
 
@@ -18,6 +19,9 @@ local view, window
 local period = 30
 local render, showIO -- defined below
 
+--- Everything below the top bar (whose sales are shown, Export and Import) starts this far down (#79).
+local TOP = 40
+
 --- A label above a big value (the totals row).
 ---@param parent table
 ---@param x number
@@ -25,11 +29,11 @@ local render, showIO -- defined below
 ---@return table value font string
 local function kpi(parent, x, label)
   local l = fs(parent, "GameFontHighlightSmall", "LEFT")
-  l:SetPoint("TOPLEFT", x, -44)
+  l:SetPoint("TOPLEFT", x, -44 - TOP)
   l:SetText(label)
   setColor(l, GREY)
   local v = fs(parent, "GameFontHighlightLarge", "LEFT")
-  v:SetPoint("TOPLEFT", x, -60)
+  v:SetPoint("TOPLEFT", x, -60 - TOP)
   return v
 end
 
@@ -57,10 +61,12 @@ local BEST_COLS = {
   { x = 350, w = 95, justify = "RIGHT" },
 }
 
---- One line about an event: "Nov 12 · Sold 20 × Thick Leather · 99s 40c".
+--- One line about an event: "Nov 12 · Sold 20 × Thick Leather · 99s 40c", and " · Name" (the
+--- character) when every character's sales are shown.
 ---@param e GoldwrightLedgerEvent
+---@param withChar boolean|nil
 ---@return string
-local function eventText(e)
+local function eventText(e, withChar)
   local what
   if e.kind == "sold" then
     what = string.format(L["Sold %s × %s · %s"], GW.Number(e.qty), e.item, GW.Money(e.money - (e.cut or 0)))
@@ -71,28 +77,71 @@ local function eventText(e)
   else
     what = string.format(L["Cancelled %s × %s"], GW.Number(e.qty), e.item)
   end
-  return GW.DateLabel(e.t) .. " · " .. what
+  local line = GW.DateLabel(e.t) .. " · " .. what
+  if withChar and e.char then line = line .. " · |cff9fc3e8" .. e.char .. "|r" end
+  return line
+end
+
+--- This character's house in words: "US Normal Alliance".
+---@return string
+local function houseLabel()
+  local h = GW.House()
+  local ruleset = ({ Normal = L["Normal"], PvP = L["PvP"], Roleplay = L["RP"], ["Roleplay PvP"] = L["RP-PvP"] })[h.ruleset]
+    or h.ruleset
+  local faction = h.side == "H" and (FACTION_HORDE or "Horde") or (FACTION_ALLIANCE or "Alliance")
+  return string.format("%s %s %s", h.region, ruleset, faction)
+end
+
+--- Sets a button's label and widens it to fit.
+---@param b table
+---@param text string
+local function fitButton(b, text)
+  b:SetText(text)
+  local f = b.GetFontString and b:GetFontString()
+  local w = f and f.GetStringWidth and f:GetStringWidth() or 0
+  b:SetWidth(math.max(90, math.floor(w + 28)))
 end
 
 --- Fills the view from the record.
 render = function()
   if not (view and view:IsShown()) then return end
+  -- Whose sales: this character, or all your characters in its house (#79). Everything below the
+  -- top bar follows.
+  local who = GW.LedgerWho()
+  local all = GW.LedgerScope() == "all"
+  local _, name = GW.CharacterKey()
+  local house = houseLabel()
+  fitButton(view.charButton, name or L["This character"])
+  fitButton(view.allButton, string.format(L["All %s characters (%d)"], house, GW.LedgerCharacterCount(who and who.hk)))
+  UI.SetSelected(view.charButton, not all)
+  UI.SetSelected(view.allButton, all)
+  view.note:SetText(
+    all
+        and string.format(
+          L["Sales of your %s characters, from auction mail read when you open a mailbox. Export and Import always take every character's sales. Buyer names are never stored."],
+          house
+        )
+      or string.format(
+        L["Sales of %s only, from auction mail read when you open a mailbox. Export and Import always take every character's sales. Buyer names are never stored."],
+        name or L["This character"]
+      )
+  )
   for _, b in ipairs(view.periodButtons) do
     UI.SetSelected(b, b.days == period)
   end
-  local all = GW.LedgerEvents(nil)
-  view.empty:SetShown(#all == 0)
-  view.content:SetShown(#all > 0)
+  local record = GW.LedgerEvents(nil) -- the whole record: empty means no auction mail read yet
+  view.empty:SetShown(#record == 0)
+  view.content:SetShown(#record > 0)
   view.session:SetText(GW.Plural(GW.session.sold, "This session: %d sale", "This session: %d sales"))
-  if #all == 0 then return end
+  if #record == 0 then return end
 
-  local t = GW.LedgerTotals(period)
+  local t = GW.LedgerTotals(period, who)
   view.net:SetText(GW.Money(t.net))
   view.sold:SetText(GW.PluralCount(t.sold, "%s unit", "%s units"))
   view.spent:SetText(GW.Money(t.spent))
   view.unsold:SetText(GW.PluralCount(t.unsold, "%s unit", "%s units"))
 
-  local items = GW.LedgerItems(period)
+  local items = GW.LedgerItems(period, who)
   local shown = 0
   for _, x in ipairs(items) do
     if x.sold > 0 and shown < BEST_ROWS then
@@ -132,13 +181,14 @@ render = function()
   view.backNone:SetShown(#back == 0)
   view.backHint:SetShown(#back > 0)
 
-  local recent = GW.LedgerEvents(nil)
+  local recent = GW.LedgerEvents(nil, who)
   for i = 1, RECENT_ROWS do
     local e = recent[#recent - i + 1]
-    view.recent[i]:SetText(e and eventText(e) or "")
+    view.recent[i]:SetText(e and eventText(e, all) or "")
   end
 
-  local months = GW.LedgerMonths()
+  -- Earlier months are kept as totals per house, not per character, so only that view shows them.
+  local months = all and GW.LedgerMonths(who and who.hk) or {}
   local parts = {}
   for i = 1, math.min(3, #months) do
     parts[#parts + 1] = string.format("%s %s", months[i].month, GW.Money(months[i].net))
@@ -215,6 +265,35 @@ local function build(parent)
   view = CreateFrame("Frame", nil, parent)
   view:SetAllPoints()
 
+  -- The top bar (#79): whose sales the rest of the window shows, and Export / Import, which always
+  -- take the whole record.
+  local showing = fs(view, "GameFontHighlightSmall", "LEFT")
+  showing:SetPoint("TOPLEFT", 16, -15)
+  showing:SetText(L["Showing"])
+  setColor(showing, GREY)
+  view.charButton = UI.ToggleButton(view, "", 130, 22, function()
+    GW.SetLedgerScope("char")
+    render()
+  end)
+  view.charButton:SetPoint("LEFT", showing, "RIGHT", 8, 0)
+  view.allButton = UI.ToggleButton(view, "", 150, 22, function()
+    GW.SetLedgerScope("all")
+    render()
+  end)
+  view.allButton:SetPoint("LEFT", view.charButton, "RIGHT", 4, 0)
+  view.importButton = UI.Button(view, L["Import"], 80, 22, function() showIO("import") end)
+  view.importButton:SetPoint("TOPRIGHT", -16, -10)
+  view.exportButton = UI.Button(view, L["Export"], 80, 22, function() showIO("export") end)
+  view.exportButton:SetPoint("RIGHT", view.importButton, "LEFT", -4, 0)
+  UI.HoverTip(
+    view.exportButton,
+    L["Copy your record to merge it into Goldwright on another computer (Import there). WoW keeps add-on data per computer."]
+  )
+  local rule = UI.Rule(view)
+  rule:SetPoint("TOPLEFT", 8, -TOP + 2)
+  rule:SetPoint("TOPRIGHT", -8, -TOP + 2)
+  rule:SetHeight(1)
+
   view.periodButtons = {}
   local prev
   for i, days in ipairs(PERIODS) do
@@ -224,23 +303,15 @@ local function build(parent)
     end)
     b.days = days
     if i == 1 then
-      b:SetPoint("TOPLEFT", 16, -10)
+      b:SetPoint("TOPLEFT", 16, -10 - TOP)
     else
       b:SetPoint("LEFT", prev, "RIGHT", 4, 0)
     end
     view.periodButtons[i] = b
     prev = b
   end
-  view.importButton = UI.Button(view, L["Import"], 80, 22, function() showIO("import") end)
-  view.importButton:SetPoint("TOPRIGHT", -16, -10)
-  view.exportButton = UI.Button(view, L["Export"], 80, 22, function() showIO("export") end)
-  view.exportButton:SetPoint("RIGHT", view.importButton, "LEFT", -4, 0)
-  UI.HoverTip(
-    view.exportButton,
-    L["Copy your record to merge it into Goldwright on another computer (Import there). WoW keeps add-on data per computer."]
-  )
   view.session = fs(view, "GameFontHighlightSmall", "RIGHT")
-  view.session:SetPoint("RIGHT", view.exportButton, "LEFT", -12, 0)
+  view.session:SetPoint("TOPRIGHT", -16, -15 - TOP)
   -- The merge result, on its own line above the footer (the top row is full).
   view.toast = fs(view, "GameFontHighlightSmall", "LEFT")
   view.toast:SetPoint("BOTTOMLEFT", 16, 48)
@@ -250,10 +321,10 @@ local function build(parent)
   view.empty = CreateFrame("Frame", nil, view)
   view.empty:SetAllPoints()
   local et = fs(view.empty, "GameFontNormalLarge", "LEFT")
-  et:SetPoint("TOPLEFT", 16, -60)
+  et:SetPoint("TOPLEFT", 16, -60 - TOP)
   et:SetText(L["No auction mail read yet"])
   local ed = fs(view.empty, "GameFontHighlight", "LEFT")
-  ed:SetPoint("TOPLEFT", 16, -88)
+  ed:SetPoint("TOPLEFT", 16, -88 - TOP)
   ed:SetWidth(720)
   ed:SetText(
     L["Open a mailbox: Goldwright reads your auction mail (sales, purchases and items that came back unsold) and keeps your record from now on. Nothing is taken out of the mail."]
@@ -267,8 +338,8 @@ local function build(parent)
   view.spent = kpi(c, 340, L["Spent buying"])
   view.unsold = kpi(c, 500, L["Came back unsold"])
 
-  UI.Header(c, L["Best sellers"], 16, -100)
-  local head = row(c, -122, BEST_COLS)
+  UI.Header(c, L["Best sellers"], 16, -100 - TOP)
+  local head = row(c, -122 - TOP, BEST_COLS)
   head[1]:SetText(L["Item"])
   head[2]:SetText(L["Sold"])
   head[3]:SetText(L["Earned"])
@@ -278,34 +349,34 @@ local function build(parent)
   end
   view.best = {}
   for i = 1, BEST_ROWS do
-    view.best[i] = row(c, -122 - i * 18, BEST_COLS)
+    view.best[i] = row(c, -122 - TOP - i * 18, BEST_COLS)
   end
   view.bestNone = fs(c, "GameFontDisable", "LEFT")
-  view.bestNone:SetPoint("TOPLEFT", 16, -144)
+  view.bestNone:SetPoint("TOPLEFT", 16, -144 - TOP)
   view.bestNone:SetText(L["Nothing sold in this period."])
 
-  UI.Header(c, L["Keeps coming back unsold"], 460, -100)
+  UI.Header(c, L["Keeps coming back unsold"], 460, -100 - TOP)
   view.back = {}
   for i = 1, BACK_ROWS do
     local l = fs(c, "GameFontHighlightSmall", "LEFT")
-    l:SetPoint("TOPLEFT", 460, -104 - i * 18)
+    l:SetPoint("TOPLEFT", 460, -104 - TOP - i * 18)
     l:SetWidth(300)
     l:SetWordWrap(false)
     view.back[i] = l
   end
   view.backNone = fs(c, "GameFontDisable", "LEFT")
-  view.backNone:SetPoint("TOPLEFT", 460, -122)
+  view.backNone:SetPoint("TOPLEFT", 460, -122 - TOP)
   view.backNone:SetText(L["Nothing so far."])
   view.backHint = fs(c, "GameFontDisableSmall", "LEFT")
-  view.backHint:SetPoint("TOPLEFT", 460, -104 - (BACK_ROWS + 1) * 18)
+  view.backHint:SetPoint("TOPLEFT", 460, -104 - TOP - (BACK_ROWS + 1) * 18)
   view.backHint:SetWidth(300)
   view.backHint:SetText(L["Price it lower, or sell it to a vendor."])
 
-  UI.Header(c, L["Latest"], 460, -250)
+  UI.Header(c, L["Latest"], 460, -250 - TOP)
   view.recent = {}
   for i = 1, RECENT_ROWS do
     local l = fs(c, "GameFontHighlightSmall", "LEFT")
-    l:SetPoint("TOPLEFT", 460, -254 - i * 18)
+    l:SetPoint("TOPLEFT", 460, -254 - TOP - i * 18)
     l:SetWidth(300)
     l:SetWordWrap(false)
     view.recent[i] = l
@@ -314,12 +385,10 @@ local function build(parent)
   view.months = fs(c, "GameFontHighlightSmall", "LEFT")
   view.months:SetPoint("BOTTOMLEFT", 16, 30)
   view.months:SetWidth(720)
-  local note = fs(view, "GameFontDisableSmall", "LEFT")
-  note:SetPoint("BOTTOMLEFT", 16, 12)
-  note:SetWidth(720)
-  note:SetText(
-    L["From your auction mail, read when you open a mailbox. One record for all characters of this WoW account on this computer; Export and Import merge it with another computer. Buyer names are never stored."]
-  )
+  -- Whose sales are shown, in words (filled by render).
+  view.note = fs(view, "GameFontDisableSmall", "LEFT")
+  view.note:SetPoint("BOTTOMLEFT", 16, 12)
+  view.note:SetWidth(720)
 end
 
 --- Redraws when the record changes (new mail, a sale message).
@@ -356,7 +425,7 @@ function GW.OpenSales()
   if not window then
     -- The same strata as the Goldwright panel: it opens in front, and a click brings either one
     -- forward (UI.Window: top-level).
-    window = UI.Window("GoldwrightSalesFrame", 800, 520, { title = "Goldwright · " .. L["Sales"], movable = true })
+    window = UI.Window("GoldwrightSalesFrame", 800, 560, { title = "Goldwright · " .. L["Sales"], movable = true })
     window:SetPoint("CENTER")
     local inset = window.Inset or window
     if window.Inset then

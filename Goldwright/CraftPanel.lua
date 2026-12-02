@@ -1,8 +1,9 @@
 --- The Goldwright Crafting panel beside Blizzard's profession window (ProfessionsFrame): the open
 --- profession's recipes with a profit badge each (CRAFT-1), sortable by profit or name, and the
 --- selected recipe's materials, cost, output value, profit after the cut and sell rate (CRAFT-2),
---- with currencies such as Merchant's Favor listed apart from gold (CRAFT-3). Rules without UI live
---- in Crafting.lua.
+--- with currencies such as Merchant's Favor listed apart from gold (CRAFT-3), and for gear that can be
+--- disenchanted what disenchanting it is worth (goldwright-addon #73, Disenchant.lua). Rules without
+--- UI live in Crafting.lua.
 ---
 --- Read-only and taint-safe: the panel is our own window anchored beside ProfessionsFrame. It never
 --- hooks or changes Blizzard's frames or recipe rows, assigns no Blizzard globals and calls no
@@ -59,7 +60,8 @@ local function itemName(itemID)
   return name or string.format(L["Item %s"], itemID)
 end
 
---- The badge for a recipe row: "+9c profit" (blue), "−4c loss" (orange), or a grey note.
+--- The badge for a recipe row: "+9c profit" (blue), "−4c loss" (orange), or a grey note ("No sales"
+--- when the output doesn't sell at the house the panel prices at, #72).
 ---@param p GoldwrightCraftPrice
 ---@return string text
 ---@return number[] color {r, g, b}
@@ -69,6 +71,7 @@ function GW.ProfitBadge(p)
     if p.profit <= -0.5 then return string.format(L["%s loss"], GW.SignedMoney(p.profit)), GW.SIGNAL_ORANGE end
     return L["Break even"], GREY
   end
+  if p.noSales then return L["No sales"], GREY end -- the output doesn't sell at this house (#72)
   if p.noOutput then return L["No item made"], GREY end
   return L["No price data"], GREY
 end
@@ -86,9 +89,13 @@ local function profitLine(p, cur)
       if p.profit <= -0.5 then return string.format(L["%s loss per craft, plus %s"], money, cur) end
       return string.format(L["Break even per craft, plus %s"], cur)
     end
+    if p.noSales then
+      return string.format(L["No recent sales at %s, plus %s"], GW.HOUSE_NAMES[p.outputSide] or "?", cur)
+    end
     if p.noOutput then return string.format(L["No item made, plus %s"], cur) end
     return string.format(L["No price data, plus %s"], cur)
   end
+  if p.noSales then return string.format(L["No recent sales at %s"], GW.HOUSE_NAMES[p.outputSide] or "?") end
   if p.profit then
     if p.profit >= 0.5 then return string.format(L["%s profit per craft"], money) end
     if p.profit <= -0.5 then return string.format(L["%s loss per craft"], money) end
@@ -121,6 +128,20 @@ local function hintShort(hint)
   if not hint then return nil end
   if hint.pct then return string.format(L["+%d%% at %s"], hint.pct, houseName(hint.side)) end
   return string.format(L["Sells at %s"], houseName(hint.side))
+end
+
+--- When today's listings are far from the normal price the output is valued at (#72): "Listed now at
+--- 1g 43s, above its normal price. " (signalPct setting), so today's price stays visible.
+---@param p GoldwrightCraftPrice
+---@return string|nil text with a trailing space, nil when close to normal or not known
+local function listedNote(p)
+  local now, normal = p.outputNow, p.outputIsNormal and p.outputUnit
+  if not (now and normal and normal > 0) then return nil end
+  local pct = (now / normal - 1) * 100
+  if math.abs(pct) < GW.Opt("signalPct") then return nil end
+  local fmt = pct > 0 and L["Listed now at %s, above its normal price."]
+    or L["Listed now at %s, below its normal price."]
+  return string.format(fmt, GW.Money(math.floor(now + 0.5))) .. " "
 end
 
 --- The detail note: where the prices come from, or why the other house is worth a look.
@@ -234,6 +255,64 @@ local function setLine(line, text, color)
   setColor(line.value, color or WHITE)
 end
 
+--- Stacks the summary lines under "Per Craft" and the note below them. The Disenchant value line
+--- (with its materials underneath) takes room only when it is shown.
+---@param d table panel.detail
+---@param disenchant boolean show the Disenchant value line
+local function placeLines(d, disenchant)
+  local ly = d.linesY
+  for _, key in ipairs(d.order) do
+    local line = d.lines[key]
+    local shown = key ~= "disenchant" or disenchant
+    line.label:SetShown(shown)
+    line.value:SetShown(shown)
+    if line.sub then line.sub:SetShown(shown) end
+    if shown then
+      line.label:ClearAllPoints()
+      line.label:SetPoint("TOPLEFT", d.x, ly)
+      line.value:ClearAllPoints()
+      line.value:SetPoint("TOPRIGHT", d.view, "TOPLEFT", d.x + d.colW, ly)
+      ly = ly - 20
+      if line.sub then
+        line.sub:ClearAllPoints()
+        line.sub:SetPoint("TOPRIGHT", d.view, "TOPLEFT", d.x + d.colW, ly + 4)
+        ly = ly - 12
+      end
+    end
+  end
+  d.note:ClearAllPoints()
+  d.note:SetPoint("TOPLEFT", d.x, ly - 6)
+end
+
+--- The Disenchant value line: the average worth of disenchanting what the recipe makes, at the
+--- normal prices of the house the panel prices at, and the materials it gives (goldwright-addon #73).
+--- A fact beside the output value; profit stays based on selling.
+---@param d table panel.detail
+---@param rec GoldwrightRecipe
+---@param p GoldwrightCraftPrice
+---@return boolean shown false when the output can't be disenchanted
+local function renderDisenchant(d, rec, p)
+  local de = rec.outputItemID and GW.DisenchantValue(rec.outputItemID, p.side)
+  if not de then return false end
+  local line = d.lines.disenchant
+  if de.value then
+    setLine(line, "~" .. GW.Money(de.value * p.avgQty))
+  else
+    setLine(line, L["No price data"], GREY)
+  end
+  local priced, unpriced = {}, {}
+  for _, m in ipairs(de.materials) do
+    local list = (m.unit or not de.value) and priced or unpriced
+    list[#list + 1] = itemName(m.itemID)
+  end
+  local text = table.concat(priced, ", ")
+  if #unpriced > 0 then
+    text = text .. " · " .. string.format(L["Not counted, no price data: %s"], table.concat(unpriced, ", "))
+  end
+  line.sub:SetText(text)
+  return true
+end
+
 --- Redraws the selected recipe's detail (CRAFT-2, CRAFT-3).
 local function renderDetail()
   local d = panel.detail
@@ -249,15 +328,13 @@ local function renderDetail()
     for _, line in pairs(d.lines) do
       line.label:Hide()
       line.value:Hide()
+      if line.sub then line.sub:Hide() end
     end
     d.note:SetText("")
     return
   end
-  for _, line in pairs(d.lines) do
-    line.label:Show()
-    line.value:Show()
-  end
   local rec, p = r.recipe, r.price
+  placeLines(d, renderDisenchant(d, rec, p))
   d.title:SetText(rec.name)
   local makes
   if rec.outputItemID then
@@ -315,7 +392,9 @@ local function renderDetail()
   end
   if p.value then
     local each = p.avgQty == 1 and "" or string.format(" (%s × %s)", qtyText(p.avgQty), GW.Money(p.outputUnit))
-    setLine(d.lines.value, GW.Money(p.value) .. each)
+    -- what the value is based on (#72): the normal price, or today's for an item without history
+    local basis = p.outputIsNormal and L["normal price"] or L["today's price, no history yet"]
+    setLine(d.lines.value, GW.Money(p.value) .. each .. " · " .. basis)
     setLine(
       d.lines.cut,
       string.format(
@@ -336,7 +415,7 @@ local function renderDetail()
   else
     setLine(d.lines.rate, L["Unknown"], GREY)
   end
-  d.note:SetText(hintNote(p))
+  d.note:SetText((listedNote(p) or "") .. hintNote(p))
 end
 
 --- The tab the window shows: "recipes" (default) or "level" (Level up, LevelView.lua).
@@ -602,21 +681,28 @@ local function createPanel()
     { key = "cut", label = L["Auction house cut"] },
     { key = "profit", label = L["Profit"] },
     { key = "rate", label = L["Sell rate"] },
+    -- only for gear that can be disenchanted; after the selling lines, so value − cut = profit reads
+    -- as one sum
+    { key = "disenchant", label = L["Disenchant value"] },
   }
+  d.order, d.x, d.colW, d.linesY, d.view = {}, x, colW, y - 64, view
   for i, l in ipairs(labels) do
-    local ly = y - 64 - (i - 1) * 20
     local label = fs(view, "GameFontHighlight", "LEFT")
-    label:SetPoint("TOPLEFT", x, ly)
     label:SetText(l.label)
     setColor(label, GREY)
     local value = fs(view, "GameFontHighlight", "RIGHT")
-    value:SetPoint("TOPRIGHT", view, "TOPLEFT", x + colW, ly)
     value:SetWidth(colW - 130)
     d.lines[l.key] = { label = label, value = value }
+    d.order[i] = l.key
   end
+  -- The materials a disenchant gives, small under its value.
+  local gives = fs(view, "GameFontDisableSmall", "RIGHT")
+  gives:SetWidth(colW)
+  gives:SetWordWrap(false)
+  d.lines.disenchant.sub = gives
   d.note = fs(view, "GameFontDisableSmall", "LEFT")
-  d.note:SetPoint("TOPLEFT", x, y - 64 - #labels * 20 - 6)
   d.note:SetWidth(colW)
+  placeLines(d, false)
 
   panel.status = fs(panel, "GameFontDisableSmall", "LEFT")
   panel.status:SetPoint("BOTTOMLEFT", 14, 10)

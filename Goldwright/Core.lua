@@ -549,6 +549,43 @@ local function n36(s)
 end
 GW.N36 = n36
 
+local DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+--- Writes a number in base 36 (rounded) to keep saved scans and searches small.
+---@param x number? value
+---@return string digits "" for nil, zero or negative values
+function GW.B36(x)
+  if not x or x <= 0 then return "" end
+  x = math.floor(x + 0.5)
+  local s = ""
+  while x > 0 do
+    local d = x % 36
+    s = DIGITS:sub(d + 1, d + 1) .. s
+    x = math.floor(x / 36)
+  end
+  return s
+end
+
+--- One item's market stats (GW.MarketStats) as a full scan stores them, and a search too:
+--- "mv,minReal,units,baitPrice,baitUnits" in base 36, trailing empty fields dropped.
+---@param s GoldwrightMarketStats
+---@return string packed
+function GW.PackStats(s)
+  local b36 = GW.B36
+  return (
+    table.concat({ b36(s.mv), b36(s.minReal), b36(s.units), b36(s.baitPrice), b36(s.baitUnits) }, ","):gsub(",+$", "")
+  )
+end
+
+--- Puts packed current-listing numbers (GW.PackStats) on one house's item data.
+---@param d table the house's GoldwrightItemSide
+---@param s string|nil packed stats; nil or "" = not listed now
+local function applyStats(d, s)
+  local mv, min, units, baitPrice, baitUnits = strsplit(",", s or "")
+  d.mv, d.min, d.units = n36(mv), n36(min), n36(units) or 0
+  d.baitPrice, d.baitUnits = n36(baitPrice) or 0, n36(baitUnits) or 0
+end
+
 --- One house's numbers for an item, as GW.ItemData returns them.
 ---@class GoldwrightItemSide
 ---@field mv number|nil market value per unit (copper); nil = none listed now
@@ -560,14 +597,22 @@ GW.N36 = n36
 ---@field avg30 number|nil 30-day typical price (pack only)
 ---@field soldPerDay number|nil estimated sales per day: bought or cancelled early (pack only)
 ---@field boughtPerDay number|nil proven sales per day: partial buys and sweeps (pack only)
----@field source string "server" (data pack) or "scan" (the player's own full scan)
----@field at number|nil server time of the snapshot or scan
+---@field source string "server" (data pack), "scan" (the player's own full scan) or "search" (the
+--- player's last search of the item, goldwright-addon #70)
+---@field at number|nil server time of the snapshot, scan or search
 
 -- Parsed results by item key; false = known to have no data. Cleared by GW.ResetCache.
 local cache = {}
 
---- Clears the parsed item data cache (new pack, new scan, ruleset switch).
-function GW.ResetCache() cache = {} end
+--- Clears the parsed item data cache (new pack, new scan, ruleset switch), or one item's (a search).
+---@param key number|string|nil item key; nil = every item
+function GW.ResetCache(key)
+  if key ~= nil then
+    cache[key] = nil
+  else
+    cache = {}
+  end
+end
 
 --- Parsed per-house numbers for an item, cached.
 ---@param key number|string|nil item id, or "id:bonus" for suffix gear
@@ -605,20 +650,34 @@ function GW.ItemData(key)
   -- apart: a missing suffix key reads as not listed only when the base item isn't in the scan
   -- either; while the base item is listed, the pack's numbers for that suffix stay (#1).
   local baseID = type(key) == "string" and tonumber(key:match("^(%d+):"))
-  for side, sc in pairs(GW.HouseScans and GW.HouseScans() or {}) do
-    if not (pack and pack.snapshotAt and pack.snapshotAt >= sc.at) then
+  local packAt = pack and pack.snapshotAt or 0
+  local scans = GW.HouseScans and GW.HouseScans() or {}
+  for side, sc in pairs(scans) do
+    if not (packAt >= sc.at) then
       local s = sc.items[key]
       local d = out[side]
       local unseen = not s and baseID and sc.items[baseID] ~= nil and not (sc.suffixes and sc.suffixes[baseID])
       if (s or d) and not unseen then
         d = d or {}
-        local mv, min, units, baitPrice, baitUnits = strsplit(",", s or "")
-        d.mv, d.min, d.units = n36(mv), n36(min), n36(units) or 0
-        d.baitPrice, d.baitUnits = n36(baitPrice) or 0, n36(baitUnits) or 0
+        applyStats(d, s)
         d.source, d.at = "scan", sc.at
         out[side] = d
         any = true
       end
+    end
+  end
+  -- The player's last search of this very item (Searches.lua, #70) replaces the current-listing
+  -- numbers of that house when it is newer than both the pack and that house's full scan: the
+  -- newest of the three wins. A search only ever saw this one item, so it says nothing about others.
+  for side, items in pairs(GW.HouseSearches and GW.HouseSearches() or {}) do
+    local at, s = GW.UnpackSearch(items[key])
+    local sc = scans[side]
+    if at and at > packAt and at > (sc and sc.at or 0) then
+      local d = out[side] or {}
+      applyStats(d, s)
+      d.source, d.at = "search", at
+      out[side] = d
+      any = true
     end
   end
   cache[key] = any and out or false
@@ -735,6 +794,31 @@ function GW.LinkVariant(link)
   end
   if (f[7] or 0) ~= 0 then return "s" .. f[7] end
   return ""
+end
+
+--- The suffix key of a listing's item link, as the data pack keys suffixes ("id:bonus", bonus ids
+--- sorted), or nil when the link carries no bonus id (goldwright-addon #9). Full scans and searches
+--- store gear variants under this key.
+---@param link string|nil
+---@param itemID number
+---@return string|nil key
+function GW.SuffixKey(link, itemID)
+  local body = type(link) == "string" and link:match("item:([%-%d:]+)")
+  if not body then return nil end
+  local f, n = {}, 0
+  for x in (body .. ":"):gmatch("([^:]*):") do
+    n = n + 1
+    f[n] = tonumber(x) or 0
+  end
+  if f[1] ~= itemID then return nil end
+  local bonus = {}
+  for b = 1, f[13] or 0 do
+    local v = f[13 + b]
+    if v and v > 0 then bonus[#bonus + 1] = v end
+  end
+  if #bonus == 0 then return nil end
+  table.sort(bonus)
+  return itemID .. ":" .. table.concat(bonus, ":")
 end
 
 --- How many of an item fit in one stack, from the client's item data (nil when not loaded yet).

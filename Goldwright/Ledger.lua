@@ -14,7 +14,8 @@
 ---   computer's export: one matching pass per mailbox read.
 --- * While you're online, the game's "a buyer has been found" message plays a sound (setting) and
 ---   counts toward "sold this session". The amounts come later, from the invoice mail.
---- * After new mail is read, one chat line sums it up ("Mailbox: 12 sales for 3g 40s · 4 expired").
+--- * After new mail is read, one chat line sums it up ("Mailbox: 12 sales for 3g 40s + 52s deposits
+---   back · 4 expired"): the sales after the cut, and the deposits that come back with them (#81).
 local _, GW = ...
 local L = GW.L
 
@@ -31,6 +32,7 @@ local pending -- counts read since the last mailbox summary: { sold, net, expire
 local byName -- tooltip lookup: item name -> GW.LedgerItems entry; nil = rebuild on next use
 local boughtByName -- tooltip lookup: item name -> what you bought of it (#63); nil = rebuild on next use
 local prunedThisSession -- old events were folded into monthly totals this session
+local taggedThisSession -- this character's events without a house took its house this session (#79)
 
 --- Event kinds as one letter, in saved lines and exports (upper case = imported from an export).
 local KIND_CODE = { sold = "s", bought = "b", expired = "e", cancelled = "c" }
@@ -50,14 +52,27 @@ local function safeText(s)
   return strtrim(s)
 end
 
---- An event as one line: kind^time^quantity^money^cut^house^character^item.
+--- The house a character trades in, as a short key: region and realm type (the data pack's key)
+--- and faction side, e.g. "US_Normal:A" (#79). nil while the house isn't known.
+---@return string|nil
+local function houseKey()
+  local h = GW.House and GW.House()
+  return h and h.packKey and (h.packKey .. ":" .. (h.side or "A")) or nil
+end
+GW.LedgerHouseKey = houseKey
+
+--- A house key as saved: "US_Normal:A". Anything else (an edited line, a crafted paste) is dropped.
+local function safeHouseKey(s) return type(s) == "string" and #s <= 40 and s:match("^[%w_]+:[AHN]$") and s or nil end
+
+--- An event as one line: kind^time^quantity^money^cut^house^character^item, then ^character's house
+--- when known (#79; added at the end, so older versions read the line as before and ignore it).
 ---@param e GoldwrightLedgerEvent
 ---@param markImported boolean|nil write the imported mark (saved data), or not (exports)
 ---@return string
 local function lineOf(e, markImported)
   local code = KIND_CODE[e.kind] or "s"
   if markImported and e.imported then code = code:upper() end
-  return table.concat({
+  local fields = {
     code,
     math.floor(e.t),
     e.qty,
@@ -66,7 +81,9 @@ local function lineOf(e, markImported)
     e.house or "",
     safeText(e.char),
     safeText(e.item),
-  }, "^")
+  }
+  if e.hk then fields[#fields + 1] = e.hk end
+  return table.concat(fields, "^")
 end
 
 --- A whole number from text within [lo, hi], else nil.
@@ -98,6 +115,7 @@ local function eventOfLine(line, now)
   if f[6] == "A" or f[6] == "H" or f[6] == "N" then e.house = f[6] end
   local char = safeText(f[7])
   if char ~= "" then e.char = char end
+  e.hk = safeHouseKey(f[9])
   if f[1] ~= f[1]:lower() then e.imported = true end
   return e
 end
@@ -112,6 +130,7 @@ end
 ---@field cut number|nil sold: the auction house cut (copper)
 ---@field house string|nil "A", "H" or "N" (from the mail's sender)
 ---@field char string|nil character that got the mail
+---@field hk string|nil that character's house, "US_Normal:A" (#79)
 ---@field imported boolean|nil came from another computer's export
 
 --- The record, created on first use; events saved as lines (GW.PackLedger) are unpacked here.
@@ -125,8 +144,8 @@ local function data()
     local events, now = {}, GetServerTime()
     local tonum = tonumber
     for _, line in ipairs(d.packed) do
-      local code, t, qty, money, cut, house, char, item =
-        line:match("^(%a)%^(%d+)%^(%d+)%^(%d+)%^(%d+)%^([AHN]?)%^([^%^]*)%^(.+)$")
+      local code, t, qty, money, cut, house, char, item, hk =
+        line:match("^(%a)%^(%d+)%^(%d+)%^(%d+)%^(%d+)%^([AHN]?)%^([^%^]*)%^([^%^]+)%^?([^%^]*)$")
       local kind = code and CODE_KIND[code:lower()]
       local e
       if kind then
@@ -135,6 +154,7 @@ local function data()
         if kind == "sold" then e.cut = tonum(cut) end
         if house ~= "" then e.house = house end
         if char ~= "" then e.char = char end
+        if hk ~= "" then e.hk = safeHouseKey(hk) end
         if code ~= code:lower() then e.imported = true end
       else
         e = eventOfLine(line, now)
@@ -146,8 +166,24 @@ local function data()
   end
   d.events = d.events or {}
   d.months = d.months or {}
+  d.houseMonths = d.houseMonths or {} -- #79: the same monthly totals, per house key
   d.seen = nil -- 0.4.0 kept a mark per mail read; the events themselves tell now
   GoldwrightDB.ledger = d
+  -- #79: this character's sales from before houses were recorded take its house (a character never
+  -- changes house). Once per session, as soon as the character and its house are known. A sale at
+  -- the other faction's auction house can't be this character's, so it's left alone (two
+  -- characters can share a first name).
+  if not taggedThisSession then
+    local _, name = GW.CharacterKey()
+    local hk = houseKey()
+    if name and hk then
+      taggedThisSession = true
+      local side = hk:sub(-1)
+      for _, e in ipairs(d.events) do
+        if not e.hk and e.char == name and (not e.house or e.house == side or e.house == "N") then e.hk = hk end
+      end
+    end
+  end
   -- Old events become monthly totals once per session, when the record is first used (not at
   -- login: unpacking a heavy seller's record takes a moment).
   if not prunedThisSession then
@@ -202,17 +238,25 @@ function GW.PruneLedger(now)
     if e.t >= cutoff then
       keep[#keep + 1] = e
     else
-      local m = d.months[monthOf(e.t)] or {}
-      if e.kind == "sold" then
-        m.sold = (m.sold or 0) + e.qty
-        m.net = (m.net or 0) + (e.money or 0) - (e.cut or 0)
-      elseif e.kind == "bought" then
-        m.bought = (m.bought or 0) + e.qty
-        m.spent = (m.spent or 0) + (e.money or 0)
-      else
-        m.unsold = (m.unsold or 0) + e.qty
+      -- Into the totals of all houses, and of the event's house when known (#79).
+      local into = { d.months }
+      if e.hk then
+        d.houseMonths[e.hk] = d.houseMonths[e.hk] or {}
+        into[2] = d.houseMonths[e.hk]
       end
-      d.months[monthOf(e.t)] = m
+      for _, months in ipairs(into) do
+        local m = months[monthOf(e.t)] or {}
+        if e.kind == "sold" then
+          m.sold = (m.sold or 0) + e.qty
+          m.net = (m.net or 0) + (e.money or 0) - (e.cut or 0)
+        elseif e.kind == "bought" then
+          m.bought = (m.bought or 0) + e.qty
+          m.spent = (m.spent or 0) + (e.money or 0)
+        else
+          m.unsold = (m.unsold or 0) + e.qty
+        end
+        months[monthOf(e.t)] = m
+      end
     end
   end
   d.events = keep
@@ -227,7 +271,7 @@ end
 local function eventOf(i, patterns, now)
   local _, _, sender, subject, _, _, daysLeft = GetInboxHeaderInfo(i)
   local t = now - math.max(0, MAIL_DAYS - (tonumber(daysLeft) or MAIL_DAYS)) * 86400
-  local invoiceType, itemName, _, bid, _, _, cut, _, _, _, count = GetInboxInvoiceInfo(i)
+  local invoiceType, itemName, _, bid, _, deposit, cut, _, _, _, count = GetInboxInvoiceInfo(i)
   if (invoiceType == "seller" or invoiceType == "buyer") and itemName and bid then
     return {
       t = t,
@@ -237,6 +281,8 @@ local function eventOf(i, patterns, now)
       money = bid,
       cut = invoiceType == "seller" and (cut or 0) or nil,
       house = GW.MailHouse and GW.MailHouse(sender, true) or nil,
+      -- the deposit that comes back with a sale (#81): for the mailbox line only, never saved
+      deposit = invoiceType == "seller" and tonumber(deposit) or nil,
     }
   end
   if type(subject) ~= "string" then return nil end
@@ -263,15 +309,16 @@ local visit
 
 -- Mail the player takes out of the box (or deletes or returns), by kind, until the next read of the
 -- visit: the game shows at most 50 mails, so this tells which kind left when one from out of view
--- takes its place (#46). hooksecurefunc runs after the game's own function, while the mail is still
--- in the box; it never changes what the function does.
+-- takes its place (#46). hooksecurefunc runs after the game's own function, and by then the game may
+-- already have taken the mail off the list, so the slot now holds the next mail (#76): the kind is
+-- looked up in the list as it was at the last read. It never changes what the function does.
 if hooksecurefunc then
   for _, fn in ipairs({ "TakeInboxMoney", "AutoLootMailItem", "TakeInboxItem", "DeleteInboxItem", "ReturnInboxItem" }) do
     if type(_G[fn]) == "function" then
       hooksecurefunc(fn, function(i)
-        if not (visit and visit.taken and type(i) == "number") then return end
-        local ok, e = pcall(eventOf, i, subjectPatterns(), GetServerTime())
-        if ok and e then visit.taken[#visit.taken + 1] = signature(e) end
+        if not (visit and visit.taken and visit.list and type(i) == "number") then return end
+        local s = visit.list[i]
+        if s then visit.taken[#visit.taken + 1] = s end
       end)
     end
   end
@@ -339,7 +386,7 @@ local function claimImported(d, e)
     if x.t < e.t - SAME_MAIL_SECONDS then break end
     if x.imported and signature(x) == s and math.abs(x.t - e.t) <= SAME_MAIL_SECONDS then
       x.imported = nil -- one mail, one event: it can't stand for another copy
-      x.char = x.char or e.char
+      x.char, x.hk = x.char or e.char, x.hk or e.hk
       return true
     end
   end
@@ -362,26 +409,34 @@ function GW.ReadLedgerMail()
   if not visit or visit.key ~= key then
     visit = { key = key, base = lastInbox(d, key, char, now), seen = {}, gone = {}, taken = {} }
   end
-  local events, here = {}, {}
+  local events, here, list = {}, {}, {}
   for i = 1, shown do
     local e = eventOf(i, patterns, now)
+    list[i] = false -- not auction mail
     if e then
       events[#events + 1] = e
       local s = signature(e)
       here[s] = (here[s] or 0) + 1
+      list[i] = s
     end
   end
   -- Mail taken out of the box since the last read of this visit (#46). The game shows 50 mails at
   -- most; when one is taken, one from out of view can take its place, so a taken mail can't be told
   -- from the counts alone when both are the same kind. Up to the number the box shrank by: first the
-  -- kinds the player took (TakeInboxMoney and the like, watched below), then kinds there are fewer of.
+  -- kinds the player took (TakeInboxMoney and the like, watched above), then kinds there are fewer of.
+  -- When the whole box was in view, nothing can come into view and the counts alone tell exactly
+  -- (#76: the watch is only needed, and only used, for a box holding more than it shows).
   if visit.last then
     local drop = visit.lastTotal - total
     local took = {}
-    for _, s in ipairs(visit.taken) do
-      if drop <= 0 then break end
-      took[s] = (took[s] or 0) + 1
-      drop = drop - 1
+    if visit.lastTotal > visit.lastShown then
+      for _, s in ipairs(visit.taken) do
+        if drop <= 0 then break end
+        if (took[s] or 0) < (visit.last[s] or 0) then -- never more of a kind than the box showed
+          took[s] = (took[s] or 0) + 1
+          drop = drop - 1
+        end
+      end
     end
     for s, c in pairs(visit.last) do
       local n = math.min(math.max(0, c - (here[s] or 0) - (took[s] or 0)), drop)
@@ -393,7 +448,7 @@ function GW.ReadLedgerMail()
     end
   end
   visit.taken = {}
-  visit.last, visit.lastTotal = here, total
+  visit.last, visit.lastTotal, visit.lastShown, visit.list = here, total, shown, list
   -- The n-th mail of a kind is new when the box held fewer than n of that kind before: counting the
   -- ones taken out during this visit, which no longer show.
   local fresh, nth = {}, {}
@@ -401,15 +456,16 @@ function GW.ReadLedgerMail()
     local s = signature(e)
     nth[s] = (nth[s] or 0) + 1
     if nth[s] + (visit.gone[s] or 0) > math.max(visit.base[s] or 0, visit.seen[s] or 0) then
-      e.char = char
+      e.char, e.hk = char, houseKey()
       if claimImported(d, e) then
         byName, boughtByName = nil, nil
       else
         fresh[#fresh + 1] = e
-        pending = pending or { sold = 0, net = 0, expired = 0, cancelled = 0, bought = 0, spent = 0 }
+        pending = pending or { sold = 0, net = 0, deposits = 0, expired = 0, cancelled = 0, bought = 0, spent = 0 }
         if e.kind == "sold" then
           pending.sold = pending.sold + 1
           pending.net = pending.net + e.money - (e.cut or 0)
+          pending.deposits = pending.deposits + (e.deposit or 0)
         elseif e.kind == "bought" then
           pending.bought = pending.bought + 1
           pending.spent = pending.spent + e.money
@@ -418,6 +474,7 @@ function GW.ReadLedgerMail()
         end
       end
     end
+    e.deposit = nil -- only the mailbox line uses it; the record keeps what the sale earned
   end
   for s, c in pairs(here) do
     c = c + (visit.gone[s] or 0)
@@ -462,7 +519,19 @@ function GW.MailSummaryText()
   local p = pending
   if not p then return nil end
   local parts = {}
-  if p.sold > 0 then parts[#parts + 1] = GW.Plural(p.sold, "%d sale for %s", "%d sales for %s", GW.Money(p.net)) end
+  if p.sold > 0 and (p.deposits or 0) > 0 then
+    -- What the sales earned after the cut, and the deposits that come back with them (#81): together
+    -- the gold in the new sale mail.
+    parts[#parts + 1] = GW.Plural(
+      p.sold,
+      "%d sale for %s + %s deposit back",
+      "%d sales for %s + %s deposits back",
+      GW.Money(p.net),
+      GW.Money(p.deposits)
+    )
+  elseif p.sold > 0 then
+    parts[#parts + 1] = GW.Plural(p.sold, "%d sale for %s", "%d sales for %s", GW.Money(p.net))
+  end
   if p.expired > 0 then parts[#parts + 1] = GW.Plural(p.expired, "%d expired", "%d expired") end
   if p.cancelled > 0 then parts[#parts + 1] = GW.Plural(p.cancelled, "%d cancelled", "%d cancelled") end
   if p.bought > 0 then
@@ -576,25 +645,77 @@ end
 -- Reading the record
 ---------------------------------------------------------------------------
 
---- Events since a number of days ago (all kept events when days is nil).
+--- Which sales the Sales window and the tooltips show (#79): "char" (this character's) or "all" (all
+--- your characters in this character's house). Remembered for the account; "char" is the default.
+---@return "char"|"all"
+function GW.LedgerScope() return (GoldwrightDB and GoldwrightDB.salesScope == "all") and "all" or "char" end
+
+--- Chooses which sales are shown: "char" or "all".
+---@param scope "char"|"all"
+function GW.SetLedgerScope(scope)
+  GoldwrightDB = GoldwrightDB or {}
+  GoldwrightDB.salesScope = scope == "all" and "all" or nil
+  byName, boughtByName = nil, nil -- the tooltip lookups follow the choice
+end
+
+---@class GoldwrightLedgerWho
+---@field char string|nil only this character's events
+---@field hk string|nil only events of this house
+
+--- The filter for the shown sales: this character in its house, or every character in it. nil (every
+--- event) only while neither the house nor the character is known.
+---@return GoldwrightLedgerWho|nil
+function GW.LedgerWho()
+  local _, name = GW.CharacterKey()
+  local hk = houseKey()
+  local all = GW.LedgerScope() == "all"
+  if not hk and (all or not name) then return nil end
+  return { char = not all and name or nil, hk = hk }
+end
+
+--- Whether an event passes a filter.
+---@param e GoldwrightLedgerEvent
+---@param who GoldwrightLedgerWho|nil
+---@return boolean
+local function belongs(e, who)
+  return not who or ((not who.char or e.char == who.char) and (not who.hk or e.hk == who.hk))
+end
+
+--- How many characters have events in a house (those the record knows by name).
+---@param hk string|nil house key; nil = every house
+---@return number
+function GW.LedgerCharacterCount(hk)
+  local seen, n = {}, 0
+  for _, e in ipairs(data().events) do
+    if e.char and not seen[e.char] and (not hk or e.hk == hk) then
+      seen[e.char], n = true, n + 1
+    end
+  end
+  return n
+end
+
+--- Events since a number of days ago (all kept events when days is nil), only those passing `who`
+--- when given.
 ---@param days number|nil
+---@param who GoldwrightLedgerWho|nil
 ---@return GoldwrightLedgerEvent[]
-function GW.LedgerEvents(days)
+function GW.LedgerEvents(days, who)
   local events = data().events
-  if not days then return events end
-  local from, out = GetServerTime() - days * 86400, {}
+  if not (days or who) then return events end
+  local from, out = days and GetServerTime() - days * 86400 or 0, {}
   for _, e in ipairs(events) do
-    if e.t >= from then out[#out + 1] = e end
+    if e.t >= from and belongs(e, who) then out[#out + 1] = e end
   end
   return out
 end
 
---- Totals over the last `days`.
+--- Totals over the last `days`, only events passing `who` when given.
 ---@param days number|nil
+---@param who GoldwrightLedgerWho|nil
 ---@return { sold: number, sales: number, net: number, cut: number, bought: number, spent: number, unsold: number }
-function GW.LedgerTotals(days)
+function GW.LedgerTotals(days, who)
   local s = { sold = 0, sales = 0, net = 0, cut = 0, bought = 0, spent = 0, unsold = 0 }
-  for _, e in ipairs(GW.LedgerEvents(days)) do
+  for _, e in ipairs(GW.LedgerEvents(days, who)) do
     if e.kind == "sold" then
       s.sold, s.sales = s.sold + e.qty, s.sales + 1
       s.net, s.cut = s.net + e.money - (e.cut or 0), s.cut + (e.cut or 0)
@@ -608,12 +729,14 @@ function GW.LedgerTotals(days)
 end
 
 --- Per item over the last `days`: sold, earned after the cut, units back unsold, times back unsold,
---- the last unit price and how much of what came back or sold did sell.
+--- the last unit price and how much of what came back or sold did sell. Only events passing `who`
+--- when given.
 ---@param days number|nil
+---@param who GoldwrightLedgerWho|nil
 ---@return table[] items { item, sold, net, unsold, returns, lastUnit, lastAt, rate } sorted by earned
-function GW.LedgerItems(days)
+function GW.LedgerItems(days, who)
   local by, list = {}, {}
-  for _, e in ipairs(GW.LedgerEvents(days)) do
+  for _, e in ipairs(GW.LedgerEvents(days, who)) do
     if e.kind ~= "bought" then
       local x = by[e.item]
       if not x then
@@ -642,13 +765,14 @@ function GW.LedgerItems(days)
 end
 
 --- What you sold or tried to sell of an item in the last LEDGER_DAYS days, for the tooltip, or nil.
+--- This character's or every character's, as chosen in the Sales window (#79).
 ---@param name string|nil item name
 ---@return { sold: number, unsold: number, returns: number, lastUnit: number }|nil
 function GW.LedgerTooltipInfo(name)
   if not name then return nil end
   if not byName then
     -- Built in a local first: reading the record can tidy it (GW.PruneLedger), which clears byName.
-    local items, built = GW.LedgerItems(nil), {}
+    local items, built = GW.LedgerItems(nil, GW.LedgerWho()), {}
     for _, x in ipairs(items) do
       built[x.item] = x
     end
@@ -659,13 +783,14 @@ end
 
 --- What you bought of an item in the last LEDGER_DAYS days, for the tooltip's expanded view (#63):
 --- how many in all, and the newest purchase's price for one and its auction house. nil if none.
+--- This character's or every character's, as chosen in the Sales window (#79).
 ---@param name string|nil item name
 ---@return { bought: number, lastUnit: number, lastHouse: string|nil }|nil
 function GW.LedgerBoughtInfo(name)
   if not name then return nil end
   if not boughtByName then
     -- Built in a local first, like byName: reading the record can tidy it and clear the cache.
-    local events, built = GW.LedgerEvents(nil), {}
+    local events, built = GW.LedgerEvents(nil, GW.LedgerWho()), {}
     for _, e in ipairs(events) do
       if e.kind == "bought" and e.item and (e.qty or 0) > 0 then
         local x = built[e.item]
@@ -705,11 +830,14 @@ function GW.LedgerSalesByDay(name, house)
   return out
 end
 
---- Monthly totals of events older than LEDGER_DAYS, newest month first.
+--- Monthly totals of events older than LEDGER_DAYS, newest month first: of one house when `hk` is
+--- given (kept per house since #79), else of all houses together.
+---@param hk string|nil house key
 ---@return { month: string, sold: number, net: number, bought: number, spent: number, unsold: number }[]
-function GW.LedgerMonths()
+function GW.LedgerMonths(hk)
   local out = {}
-  for month, m in pairs(data().months) do
+  local d = data()
+  for month, m in pairs(hk and (d.houseMonths[hk] or {}) or d.months) do
     out[#out + 1] = {
       month = month,
       sold = m.sold or 0,

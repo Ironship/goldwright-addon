@@ -249,6 +249,8 @@ local function renderList()
   panel.sortProfit:SetEnabled(sortBy() ~= "profit")
   panel.sortName:SetEnabled(sortBy() ~= "name")
   panel.unlearned:SetText(showUnlearned() and L["Hide Unlearned"] or L["Show Unlearned"])
+  local ufs = panel.unlearned:GetFontString()
+  panel.unlearned:SetWidth(math.max(120, math.ceil((ufs and ufs:GetStringWidth() or 100) + 20)))
   local shownText = GW.Plural(n, "%d recipe", "%d recipes")
   if state.hidden > 0 then
     shownText = shownText .. GW.SEP .. string.format(L["%s not learned hidden"], GW.Number(state.hidden))
@@ -344,7 +346,6 @@ local function renderDetail()
     return
   end
   local rec, p = r.recipe, r.price
-  placeLines(d, renderDisenchant(d, rec, p))
   d.title:SetText(rec.name)
   local makes
   if rec.outputItemID then
@@ -363,9 +364,11 @@ local function renderDetail()
   d.makes:SetText(makes)
 
   -- materials table: name ×qty | cost | house
+  local shownMats = 0
   for i, m in ipairs(d.mats) do
     local mat = p.materials[i]
     if mat then
+      shownMats = i
       m.name:SetText(string.format("%s ×%s", itemName(mat.itemID), mat.qty and tostring(mat.qty) or "?"))
       if mat.total then
         m.cost:SetText(GW.Money(mat.total))
@@ -382,15 +385,28 @@ local function renderDetail()
     end
   end
   local extra = #p.materials - MAX_MATS
+  local matRows = math.max(1, shownMats)
+  local y = -74 - matRows * 18
+  d.more:ClearAllPoints()
+  d.more:SetPoint("TOPLEFT", d.x, y - 2)
   if extra > 0 then
     d.more:SetText(string.format(L["+ %d more"], extra))
+    y = y - 16
   elseif #p.materials == 0 then
     d.more:SetText(rec.noSchematic and L["Materials unknown."] or L["No materials."])
+    y = y - 16
   else
     d.more:SetText("")
   end
   local cur = GW.CurrencyText(p.currencies)
+  d.currency:ClearAllPoints()
+  d.currency:SetPoint("TOPLEFT", d.x, y - 2)
   d.currency:SetText(cur and string.format(L["Also needs %s (not counted in gold)"], cur) or "")
+  if cur then y = y - 16 end
+  d.perCraft:ClearAllPoints()
+  d.perCraft:SetPoint("TOPLEFT", d.x, y - 14)
+  d.linesY = y - 34
+  placeLines(d, renderDisenchant(d, rec, p))
 
   -- summary
   if p.cost then
@@ -487,13 +503,26 @@ local function renderStatus()
   setStatus(table.concat(parts, gap))
 end
 
+--- Updates the top-bar house toggle (#55: shown on both Recipes and Level up).
+local function renderHouseButton()
+  panel.house:SetText(string.format(L["Prices: %s"], houseName(GW.CraftSide())))
+  local hfs = panel.house:GetFontString()
+  panel.house:SetWidth(math.max(130, math.ceil((hfs and hfs:GetStringWidth() or 110) + 20)))
+  panel.house:SetShown(GW.House().side ~= "N")
+  panel.house:ClearAllPoints()
+  if currentTab() == "level" then
+    panel.house:SetPoint("TOPLEFT", 14, -30)
+  else
+    panel.house:SetPoint("LEFT", panel.unlearned, "RIGHT", 6, 0)
+  end
+end
+
 --- Redraws everything.
 local function render()
   if not panel then return end
   UI.SetTitle(panel, "Goldwright" .. GW.SEP .. (GW.ProfessionName() or L["Crafting"]))
   -- the house switch belongs to both tabs: drawn here, not with the list (#95)
-  panel.house:SetText(string.format(L["Prices: %s"], houseName(GW.CraftSide())))
-  panel.house:SetShown(GW.House().side ~= "N")
+  renderHouseButton()
   renderStatus()
   if currentTab() == "level" then
     -- a house switch or new prices redraw the plan's costs too (#95); the plan itself stays
@@ -524,6 +553,7 @@ local function showTab(key)
       GW.LevelView.Hide()
     end
   end
+  renderHouseButton()
   renderStatus()
   -- The list isn't drawn while Level up shows (render), so a profession switched meanwhile would
   -- leave the old profession's rows on screen: draw it from what was read last (#50).
@@ -588,27 +618,36 @@ local function createPanel()
   panel = UI.Window("GoldwrightCraftFrame", W, H, { title = "Goldwright", movable = true })
   GW.craftPanel = panel
 
+  local function fitTopButton(b, minW)
+    if not UI.Skinned() then b:SetNormalFontObject("GameFontHighlightSmall") end
+    local fsb = b:GetFontString()
+    b:SetWidth(math.max(minW, math.ceil((fsb and fsb:GetStringWidth() or minW) + 20)))
+  end
   panel.sortProfit = UI.Button(panel, L["Sort by Profit"], 110, 22, function()
     GoldwrightDB.craftSort = nil
     refresh()
   end)
+  fitTopButton(panel.sortProfit, 100)
   panel.sortProfit:SetPoint("TOPLEFT", 14, -30)
   panel.sortName = UI.Button(panel, L["Sort by Name"], 110, 22, function()
     GoldwrightDB.craftSort = "name"
     refresh()
   end)
+  fitTopButton(panel.sortName, 100)
   panel.sortName:SetPoint("LEFT", panel.sortProfit, "RIGHT", 4, 0)
   panel.unlearned = UI.Button(panel, L["Show Unlearned"], 120, 22, function()
     GoldwrightDB.craftUnlearned = not showUnlearned() or nil
     state.offset = 0
     refresh()
   end)
+  fitTopButton(panel.unlearned, 115)
   panel.unlearned:SetPoint("LEFT", panel.sortName, "RIGHT", 4, 0)
   panel.house = UI.Button(panel, string.format(L["Prices: %s"], GW.HOUSE_NAMES.A), 150, 22, function()
     GW.SetCraftSide(GW.CraftSide() == "N" and GW.House().side or "N")
     refresh()
   end)
-  panel.house:SetPoint("LEFT", panel.unlearned, "RIGHT", 8, 0)
+  fitTopButton(panel.house, 130)
+  panel.house:SetPoint("LEFT", panel.unlearned, "RIGHT", 6, 0)
   panel.house:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
     GameTooltip:SetText(L["Auction house for prices"])
@@ -620,6 +659,7 @@ local function createPanel()
   local gear = UI.Button(panel, L["Settings"], 90, 22, function()
     if GW.OpenSettings then GW.OpenSettings() end
   end)
+  fitTopButton(gear, 84)
   gear:SetPoint("TOPRIGHT", -14, -30)
   -- Filter the open profession's recipes by name (#91). Only this profession's: to look up any
   -- item's value there's the Buy tab.
@@ -697,10 +737,12 @@ local function createPanel()
     row.name:SetWordWrap(false)
     row.sub = fs(row, "GameFontDisableSmall", "LEFT")
     row.sub:SetPoint("BOTTOMLEFT", 32, 2)
-    row.sub:SetWidth(130)
+    row.sub:SetWidth(LIST_W - 32 - 124 - 12)
     row.sub:SetWordWrap(false)
     row.badge = fs(row, "GameFontHighlightSmall", "RIGHT")
     row.badge:SetPoint("BOTTOMRIGHT", -4, 2)
+    row.badge:SetWidth(124)
+    row.badge:SetWordWrap(false)
     row:SetScript("OnClick", function(self)
       if self.r then GW.SelectRecipe(self.r.recipe.id) end
     end)
@@ -764,7 +806,7 @@ local function createPanel()
   d.currency:SetPoint("TOPLEFT", x, y - 18)
   d.currency:SetWidth(colW)
 
-  header(view, L["Per Craft"], x, y - 44)
+  d.perCraft = header(view, L["Per Craft"], x, y - 44)
   d.lines = {}
   local labels = {
     { key = "cost", label = L["Total cost"] },
